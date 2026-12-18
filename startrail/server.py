@@ -35,7 +35,7 @@ WEB_DIR = Path(__file__).resolve().parent / "web"
 class RuntimeState:
     def __init__(self) -> None:
         self.config: AppConfig = load_config()
-        self.catalog = StarmapCatalog()
+        self.catalog = StarmapCatalog(channel=self.config.starmap_channel)
         self.recorder = FlightRecorder(self.catalog)
         self.copilot = CoPilotEngine(self.config.copilot)
         self.conn = TelemetryConnectionState()
@@ -195,6 +195,16 @@ class CoPilotUpdate(BaseModel):
     qt_eta_warn_s: float | None = None
 
 
+class ChannelSwitchRequest(BaseModel):
+    channel: str
+
+
+class CustomImportRequest(BaseModel):
+    channel: str = "ptu"
+    version_label: str = ""
+    payload: Any
+
+
 @app.get("/api/health")
 async def api_health() -> dict[str, Any]:
     return {
@@ -202,6 +212,8 @@ async def api_health() -> dict[str, Any]:
         "version": __version__,
         "mode": runtime.config.mode,
         "status": runtime.conn.status,
+        "starmap_channel": runtime.catalog.channel,
+        "starmap_version": runtime.catalog.meta.get("game_version", ""),
         "catalog_count": len(runtime.catalog.locations),
         "systems": runtime.catalog.systems,
     }
@@ -300,6 +312,12 @@ async def api_starmap(system: str = "stanton") -> dict[str, Any]:
     if s not in runtime.catalog.systems and runtime.catalog.systems:
         s = runtime.catalog.systems[0]
     return {
+        "channel": runtime.catalog.channel,
+        "meta": runtime.catalog.meta,
+        "channels": {
+            "live": runtime.catalog.get_channel_summary("live"),
+            "ptu": runtime.catalog.get_channel_summary("ptu"),
+        },
         "system": s,
         "systems": runtime.catalog.systems,
         "source": runtime.catalog.source,
@@ -308,13 +326,50 @@ async def api_starmap(system: str = "stanton") -> dict[str, Any]:
     }
 
 
+@app.get("/api/starmap/versions")
+async def api_starmap_versions() -> dict[str, Any]:
+    return await runtime.catalog.check_upstream_versions()
+
+
+@app.post("/api/starmap/channel")
+async def api_starmap_channel(body: ChannelSwitchRequest) -> dict[str, Any]:
+    ch = body.channel.lower()
+    if ch not in ("live", "ptu"):
+        raise HTTPException(status_code=400, detail="Channel must be 'live' or 'ptu'")
+    runtime.config.starmap_channel = ch
+    save_config(runtime.config)
+    runtime.catalog.load(ch)
+    return {
+        "ok": True,
+        "channel": runtime.catalog.channel,
+        "meta": runtime.catalog.meta,
+        "count": len(runtime.catalog.locations),
+    }
+
+
 @app.post("/api/starmap/refresh")
-async def api_starmap_refresh() -> dict[str, Any]:
+async def api_starmap_refresh(channel: str | None = None) -> dict[str, Any]:
+    target = (channel or runtime.catalog.channel).lower()
+    if target not in ("live", "ptu"):
+        raise HTTPException(status_code=400, detail="Channel must be 'live' or 'ptu'")
     try:
-        count = await runtime.catalog.refresh_from_wiki()
-        return {"ok": True, "count": count, "systems": runtime.catalog.systems}
+        info = await runtime.catalog.refresh_channel(target)
+        return {"ok": True, "channel": target, "versions": info}
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Failed to refresh catalog: {exc}")
+        raise HTTPException(status_code=502, detail=f"Failed to refresh {target.upper()} catalog: {exc}")
+
+
+@app.post("/api/starmap/import")
+async def api_starmap_import(body: CustomImportRequest) -> dict[str, Any]:
+    try:
+        summary = runtime.catalog.import_custom_positions(
+            channel=body.channel,
+            raw_payload=body.payload,
+            version_label=body.version_label,
+        )
+        return {"ok": True, "summary": summary}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Import failed: {exc}")
 
 
 @app.get("/api/sessions")

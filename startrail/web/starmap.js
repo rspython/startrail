@@ -6,9 +6,19 @@
  */
 
 const SYSTEM_DEFAULT_SCALE = {
-  stanton: 1.05e8,
-  pyro: 1.75e8,
-  nyx: 9.8e7,
+  stanton: 1.15e8,
+  pyro: 1.85e8,
+  nyx: 1.58e8,
+};
+
+// Known iconic asteroid rings/belts (radius in meters around star origin)
+const SYSTEM_BELTS = {
+  stanton: [{ name: "Aaron Halo", radius: 15.5e9, width: 1.2e9, color: "rgba(130, 178, 215, 0.14)" }],
+  nyx: [
+    { name: "Glaciem Ring", radius: 15.0e9, width: 1.4e9, color: "rgba(120, 200, 245, 0.22)" },
+    { name: "Keeger Belt", radius: 48.0e9, width: 2.2e9, color: "rgba(165, 190, 215, 0.16)" },
+  ],
+  pyro: [{ name: "Akiro Cluster", radius: 28.0e9, width: 1.8e9, color: "rgba(232, 136, 92, 0.12)" }],
 };
 
 export function formatDistance(meters) {
@@ -341,9 +351,10 @@ export class StarmapCanvas {
       ctx.fill();
     }
 
-    // 3. Concentric holographic range rings around star (10, 20, 30, 40 Gm)
+    // 3. Concentric holographic range rings & asteroid belts
     if (this.layers.orbits && this.cam.mpp > 1.5e7) {
       this._drawRangeRings(ctx);
+      this._drawAsteroidBelts(ctx);
     }
 
     // 4. Orbital paths
@@ -362,10 +373,16 @@ export class StarmapCanvas {
     const mpp = this.cam.mpp;
     const visible = [];
 
+    // Identify the system's star UUID so deep-space star-orbiting hubs (Levski, PSS, QV Breaker, Lagrange stations)
+    // are always shown cleanly at system scale
+    const starNode = this.locations.find((l) => l.type === "Star");
+    const starUuid = starNode ? starNode.uuid : null;
+
     for (const loc of this.locations) {
       const t = loc.type;
       const isVisited = this.visitedMap.has(loc.uuid);
       const isSelected = loc.uuid === this.selectedUuid;
+      const isDeepSpaceHub = !loc.parent_uuid || loc.parent_uuid === starUuid;
 
       if (t === "Star" || t === "Planet") {
         visible.push(loc);
@@ -374,18 +391,45 @@ export class StarmapCanvas {
         visible.push(loc);
       } else if (t === "Moon") {
         if (mpp < 3.5e7 || isVisited || isSelected) visible.push(loc);
-      } else if (t === "LandingZone" || t === "Manmade") {
+      } else if (t === "Manmade" || t === "Manmade_VisibleOnInteraction") {
+        if (loc.hidden && !isVisited && !isSelected) continue;
         if (loc.name.startsWith("Comm Array ") && mpp > 5e5 && !isSelected) continue;
-        if (mpp < 1.8e7 || loc.name.includes("Gateway") || isVisited || isSelected) visible.push(loc);
+        // Deep-space hubs (Levski, PSS Alpha/Delta/Lambda/Theta, QV Breaker, Glaciem Transit,
+        // Pyro Checkmate/Gaslight/Patch City/etc., Stanton Lagrange L1-L5) show at system zoom!
+        if (
+          (this.layers.pois && isDeepSpaceHub) ||
+          loc.name.includes("Gateway") ||
+          loc.name === "Levski" ||
+          mpp < 1.8e7 ||
+          isVisited ||
+          isSelected
+        ) {
+          visible.push(loc);
+        }
+      } else if (t === "LandingZone") {
+        if (loc.hidden && !isVisited && !isSelected) continue;
+        if (mpp < 1.8e7 || isVisited || isSelected) visible.push(loc);
       } else if (this.layers.pois && (t === "Outpost" || t === "PointOfInterest")) {
         if (loc.hidden && !isVisited && !isSelected) continue;
-        if (mpp < 1.8e5 || (isVisited && mpp < 8e6) || isSelected) visible.push(loc);
+        const isPtuHighlight = loc.data_source === "uex-ptu";
+        if (mpp < 2.4e5 || (isPtuHighlight && mpp < 1.6e6) || (isVisited && mpp < 8e6) || isSelected) {
+          visible.push(loc);
+        }
       }
     }
 
     const priorityOf = (loc) => {
       if (loc.uuid === this.selectedUuid || loc.uuid === this.hoveredUuid) return 0;
-      return { Star: 1, Planet: 2, Anomaly: 3, Moon: 4, LandingZone: 5, Manmade: 6 }[loc.type] ?? 7;
+      if (loc.name === "Levski") return 2;
+      return {
+        Star: 1,
+        Planet: 2,
+        Anomaly: 3,
+        Moon: 4,
+        LandingZone: 5,
+        Manmade: 5,
+        Manmade_VisibleOnInteraction: 6,
+      }[loc.type] ?? 7;
     };
     visible.sort((a, b) => priorityOf(a) - priorityOf(b));
 
@@ -426,6 +470,32 @@ export class StarmapCanvas {
       const lblPt = this.project(0, radius, 0);
       ctx.fillStyle = "rgba(126, 172, 210, 0.28)";
       ctx.fillText(`${gm} GM`, lblPt.sx + 5, lblPt.sy - 3);
+    }
+    ctx.restore();
+  }
+
+  _drawAsteroidBelts(ctx) {
+    const belts = SYSTEM_BELTS[this.system] || [];
+    if (!belts.length) return;
+    ctx.save();
+    for (const belt of belts) {
+      const pxRadius = belt.radius / this.cam.mpp;
+      if (pxRadius < 35) continue;
+      // Draw a stippled celestial belt ring
+      const dots = Math.min(220, Math.max(72, Math.round(pxRadius * 0.9)));
+      ctx.fillStyle = belt.color;
+      for (let i = 0; i < dots; i++) {
+        const ang = (i / dots) * Math.PI * 2;
+        const jitter = (((i * 37) % 19) / 19 - 0.5) * belt.width;
+        const r = belt.radius + jitter;
+        const pt = this.project(Math.cos(ang) * r, Math.sin(ang) * r, (((i * 13) % 7) - 3) * 2e7);
+        ctx.fillRect(pt.sx, pt.sy, 1.5, 1.5);
+      }
+      // Subtle belt label on the lower-right quadrant
+      const lpt = this.project(belt.radius * 0.72, -belt.radius * 0.72, 0);
+      ctx.font = '400 9.5px "IBM Plex Mono", monospace';
+      ctx.fillStyle = "rgba(141, 178, 210, 0.42)";
+      ctx.fillText(belt.name.toUpperCase(), lpt.sx + 6, lpt.sy);
     }
     ctx.restore();
   }
@@ -537,8 +607,8 @@ export class StarmapCanvas {
       r = Math.max(3.5, Math.min(11, 3.6e5 / this.cam.mpp + 3));
     } else if (t === "Anomaly") {
       r = 5.5;
-    } else if (t === "LandingZone" || t === "Manmade") {
-      r = 3.2;
+    } else if (t === "LandingZone" || t === "Manmade" || t === "Manmade_VisibleOnInteraction") {
+      r = loc.name === "Levski" ? 4.8 : t === "Manmade" ? 3.4 : 2.7;
     } else {
       r = 2.2;
     }
@@ -561,10 +631,17 @@ export class StarmapCanvas {
       ctx.lineWidth = 1.4;
       ctx.strokeRect(-4.5, -4.5, 9, 9);
       ctx.restore();
-    } else if (t === "LandingZone" || t === "Manmade") {
-      ctx.fillStyle = visit ? "#F4B860" : "#CFE5F7";
+    } else if (t === "LandingZone" || t === "Manmade" || t === "Manmade_VisibleOnInteraction") {
+      ctx.fillStyle =
+        loc.name === "Levski"
+          ? "#F4B860"
+          : visit
+            ? "#F4B860"
+            : t === "Manmade_VisibleOnInteraction"
+              ? "rgba(130, 205, 245, 0.85)"
+              : "#DCECF8";
       ctx.beginPath();
-      ctx.arc(p.sx, p.sy, 2.8, 0, Math.PI * 2);
+      ctx.arc(p.sx, p.sy, r, 0, Math.PI * 2);
       ctx.fill();
     } else if (t === "Planet" || t === "Moon") {
       // 3D-lit sphere shading
@@ -595,15 +672,25 @@ export class StarmapCanvas {
       ctx.setLineDash([]);
     }
 
+    const isMajorHub =
+      loc.name === "Levski" ||
+      loc.name === "Checkmate" ||
+      loc.name === "Orbituary" ||
+      loc.name === "Ruin Station" ||
+      loc.name.startsWith("People's Service") ||
+      loc.name.startsWith("Transit Point Glaciem");
+
     const showLabel =
       t === "Star" ||
       t === "Planet" ||
       t === "Anomaly" ||
+      isMajorHub ||
       isSelected ||
       isHovered ||
       (t === "Moon" && this.cam.mpp < 1.8e7) ||
-      ((t === "LandingZone" || t === "Manmade") && this.cam.mpp < 4.5e6) ||
-      this.cam.mpp < 8.5e4;
+      ((t === "LandingZone" || t === "Manmade" || t === "Manmade_VisibleOnInteraction") && this.cam.mpp < 6.5e7) ||
+      (loc.data_source === "uex-ptu" && this.cam.mpp < 1.6e6) ||
+      this.cam.mpp < 1.2e5;
 
     if (showLabel) {
       const text = loc.name;
@@ -674,6 +761,6 @@ export class StarmapCanvas {
     const shipLabel = this.liveFrame?.vehicle?.name || "Pilot";
     ctx.font = '500 10.5px "Exo 2", sans-serif';
     ctx.fillStyle = pos.inQt ? "#52C8FF" : "#4DE0A5";
-    ctx.fillText(shipLabel, p.sx + 13, p.sy - 7);
+    ctx.fillText(shipLabel, p.sx + 13, p.sy - 13);
   }
 }

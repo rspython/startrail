@@ -16,7 +16,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 USER_DATA_DIR = PROJECT_ROOT / "user_data"
 CONFIG_PATH = USER_DATA_DIR / "config.json"
 DB_PATH = USER_DATA_DIR / "startrail.db"
-CATALOG_PATH = PROJECT_ROOT / "data" / "starmap_catalog.json"
+DATA_DIR = PROJECT_ROOT / "data"
+CATALOG_PATH = DATA_DIR / "starmap_live.json"
+CATALOG_LIVE_PATH = DATA_DIR / "starmap_live.json"
+CATALOG_PTU_PATH = DATA_DIR / "starmap_ptu.json"
+LEGACY_CATALOG_PATH = DATA_DIR / "starmap_catalog.json"
 
 # Granular catalog of every individual voice callout so users can toggle each message.
 MESSAGE_CATALOG: list[dict[str, Any]] = [
@@ -111,6 +115,7 @@ class CoPilotConfig(BaseModel):
 
 class AppConfig(BaseModel):
     mode: str = "simulator"  # simulator | live
+    starmap_channel: str = "live"  # live | ptu
     grpc_host: str = "127.0.0.1"
     grpc_port: int = 2942
     passphrase: str = ""

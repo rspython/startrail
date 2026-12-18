@@ -219,3 +219,15 @@ def test_fastapi_endpoints() -> None:
         r_idx = client.get("/")
         assert r_idx.status_code == 200
         assert "StarTrail" in r_idx.text
+
+        # Verify LIVE -> PTU channel switching and Nyx PTU settlements
+        r_ptu = client.post("/api/starmap/channel", json={"channel": "ptu"})
+        assert r_ptu.status_code == 200
+        assert r_ptu.json()["channel"] == "ptu"
+        r_nyx_ptu = client.get("/api/starmap?system=nyx")
+        nyx_names = {l["name"] for l in r_nyx_ptu.json()["locations"]}
+        assert "Levski" in nyx_names
+        assert "People's Service Station Delta" in nyx_names
+        assert "Shubin Complex FOE-759" in nyx_names
+        # Restore LIVE channel
+        client.post("/api/starmap/channel", json={"channel": "live"})

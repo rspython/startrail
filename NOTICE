@@ -21,6 +21,9 @@ by Roberts Space Industries or Cloud Imperium Games.
    original geometric SVG icons. No Cloud Imperium Games artwork, UI icons, ship
    manufacturer logos, or proprietary fonts are included in this repository.
 
-3. Community Starmap Coordinate Data
-   Static celestial coordinates cached in data/starmap_catalog.json are retrieved from
-   the community Star Citizen Wiki API (https://api.star-citizen.wiki/api/locations/positions).
+3. Community Starmap Coordinate & Version Data
+   Static celestial coordinates cached in data/starmap_live.json and data/starmap_ptu.json
+   are retrieved from the community Star Citizen Wiki API
+   (https://api.star-citizen.wiki/api/locations/positions and /api/game-versions) and
+   enriched with LIVE/PTU version & outpost metadata from the UEX Corp public API
+   (https://api.uexcorp.space/2.0/).

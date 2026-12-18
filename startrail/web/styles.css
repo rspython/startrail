@@ -406,6 +406,37 @@ html, body {
 .dh-scale {
   color: var(--ink-mute);
 }
+.dh-version-line {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.1em;
+  color: var(--ink-mute);
+  margin-top: -6px;
+}
+
+.channel-status-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  margin-top: 8px;
+}
+.channel-item {
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--hairline);
+}
+.ch-ver {
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--ink);
+  margin-top: 2px;
+}
+.dock-btn.ptu-active {
+  color: var(--gold);
+  background: var(--gold-soft);
+}
 
 /* Floating Bottom-Center Glass Command Pill */
 .map-dock {

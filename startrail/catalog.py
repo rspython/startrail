@@ -1,24 +1,58 @@
-"""Static Star Citizen starmap coordinate catalog loader and location matcher.
+"""Channel-aware (LIVE / PTU) Star Citizen starmap coordinate catalog & version verifier.
 
-Coordinates sourced from the community Star Citizen Wiki API
-(https://api.star-citizen.wiki/api/locations/positions).
+- LIVE catalog: synced from Star Citizen Wiki API (https://api.star-citizen.wiki/api/locations/positions)
+  and verified against https://api.star-citizen.wiki/api/game-versions + https://api.uexcorp.space/2.0/game_versions.
+- PTU catalog: uses the newest PTU build from Star Citizen Wiki API when available, or pairs
+  the latest DataForge 3D coordinate base with newly added PTU locations discovered via UEX Corp
+  API (tagged as approximate surface/orbital coordinates until exact Data.p4k coordinates drop),
+  and also supports importing a local starmap_positions.json extracted from PTU Data.p4k.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
+import time
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from startrail.config import CATALOG_PATH
+from startrail.config import (
+    CATALOG_LIVE_PATH,
+    CATALOG_PTU_PATH,
+    LEGACY_CATALOG_PATH,
+)
 
 WIKI_POSITIONS_URL = "https://api.star-citizen.wiki/api/locations/positions"
+WIKI_VERSIONS_URL = "https://api.star-citizen.wiki/api/game-versions"
+UEX_VERSIONS_URL = "https://api.uexcorp.space/2.0/game_versions"
+UEX_BASE_URL = "https://api.uexcorp.space/2.0"
 
-# Curated biome color accents for planets and stars (purely visual cartography, no CIG assets)
+UEX_SYSTEM_IDS = {
+    55: "nyx",
+    64: "pyro",
+    68: "stanton",
+}
+
+# Known alias map so UEX names don't duplicate existing Wiki DataForge entries
+UEX_ALIASES = {
+    "stantongatewaynyx": "stantongateway",
+    "pyrogatewaynyx": "pyrogateway",
+    "stantongatewaypyro": "stantongateway",
+    "nyxgatewaypyro": "nyxgateway",
+    "pyrogatewaystanton": "pyrogateway",
+    "nyxgatewaystanton": "nyxgateway",
+    "terragatewaystanton": "terragateway",
+    "checkmatestation": "checkmate",
+    "greenimperialhousingexchange": "grimhex",
+    "deakinsresearch": "deakinsresearchoutpost",
+    "hickesresearch": "hickesresearchoutpost",
+    "shadyglen": "shadyglenfarms",
+}
+
 BODY_PALETTE: dict[str, str] = {
     "stanton": "#F2C679",
     "pyro": "#E86A3B",
@@ -45,37 +79,129 @@ BODY_PALETTE: dict[str, str] = {
     "pyro iv": "#A57B6B",
     "pyro v": "#C9925B",
     "terminus": "#6F889B",
-    "nyx i": "#8B8178",
+    "nyx i": "#7DA3B8",
     "nyx ii": "#A18E7C",
     "nyx iii": "#6E8EA8",
+    "levski": "#F4B860",
 }
 
-MAJOR_TYPES = {"Star", "Planet", "Moon", "LandingZone", "Manmade", "Anomaly"}
+MAJOR_TYPES = {
+    "Star",
+    "Planet",
+    "Moon",
+    "LandingZone",
+    "Manmade",
+    "Manmade_VisibleOnInteraction",
+    "Anomaly",
+}
 
 
 def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
 
 
+def _normalize_wiki_locations(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    for x in raw:
+        name = (x.get("name") or "").strip()
+        if not name or name.startswith("<=") or name == "UNINITIALIZED":
+            continue
+        cleaned.append(
+            {
+                "uuid": x["uuid"],
+                "name": name,
+                "type": x.get("type") or "Unknown",
+                "system": (x.get("system") or "").lower(),
+                "parent_uuid": x.get("parent_uuid"),
+                "hidden": bool(x.get("hidden", False)),
+                "qt_valid": bool(x.get("qt_valid", False)),
+                "x": float(x.get("x", 0.0)),
+                "y": float(x.get("y", 0.0)),
+                "z": float(x.get("z", 0.0)),
+                "approximate": bool(x.get("approximate", False)),
+                "data_source": x.get("data_source", "wiki-dataforge"),
+            }
+        )
+    return cleaned
+
+
+def _deterministic_surface_offset(seed_text: str, radius_m: float) -> tuple[float, float, float]:
+    """Place a PTU location with unknown exact surface XYZ cleanly onto its parent body's globe."""
+    h = hashlib.sha256(seed_text.encode("utf-8")).digest()
+    u = int.from_bytes(h[0:4], "big") / 2**32
+    v = int.from_bytes(h[4:8], "big") / 2**32
+    theta = u * 2.0 * math.pi
+    phi = (v - 0.5) * math.pi * 0.72
+    dx = radius_m * math.cos(phi) * math.cos(theta)
+    dy = radius_m * math.cos(phi) * math.sin(theta)
+    dz = radius_m * math.sin(phi)
+    return (dx, dy, dz)
+
+
 class StarmapCatalog:
-    def __init__(self, path: Path = CATALOG_PATH) -> None:
-        self.path = path
+    def __init__(self, channel: str = "live") -> None:
+        self.channel: str = "ptu" if channel == "ptu" else "live"
+        self.meta: dict[str, Any] = {}
         self.source: str = WIKI_POSITIONS_URL
         self.locations: list[dict[str, Any]] = []
         self.by_uuid: dict[str, dict[str, Any]] = {}
         self.by_name_norm: dict[str, list[dict[str, Any]]] = {}
         self.systems: list[str] = []
-        self.load()
+        self.upstream_versions: dict[str, Any] = {}
+        self.load(self.channel)
 
-    def load(self) -> None:
-        if not self.path.exists():
-            self.locations = []
-            self.by_uuid = {}
-            self.by_name_norm = {}
-            self.systems = []
-            return
-        raw = json.loads(self.path.read_text(encoding="utf-8"))
+    def _path_for(self, channel: str) -> Path:
+        return CATALOG_PTU_PATH if channel == "ptu" else CATALOG_LIVE_PATH
+
+    def get_channel_summary(self, channel: str) -> dict[str, Any]:
+        p = self._path_for(channel)
+        if not p.exists() and channel == "live" and LEGACY_CATALOG_PATH.exists():
+            p = LEGACY_CATALOG_PATH
+        if not p.exists():
+            return {"channel": channel, "available": False, "count": 0, "game_version": "Not synced"}
+        try:
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            return {
+                "channel": channel,
+                "available": True,
+                "count": raw.get("count", len(raw.get("locations", []))),
+                "game_version": raw.get("game_version") or "Unknown",
+                "wiki_build": raw.get("wiki_build") or "",
+                "source": raw.get("source") or WIKI_POSITIONS_URL,
+                "synced_at": raw.get("synced_at") or "",
+                "ptu_additions": raw.get("ptu_additions", 0),
+                "is_custom_import": bool(raw.get("is_custom_import", False)),
+            }
+        except Exception:
+            return {"channel": channel, "available": False, "count": 0, "game_version": "Error"}
+
+    def load(self, channel: str | None = None) -> None:
+        if channel in ("live", "ptu"):
+            self.channel = channel
+        path = self._path_for(self.channel)
+        if not path.exists():
+            if CATALOG_LIVE_PATH.exists():
+                path = CATALOG_LIVE_PATH
+            elif LEGACY_CATALOG_PATH.exists():
+                path = LEGACY_CATALOG_PATH
+            else:
+                self.locations = []
+                self.by_uuid = {}
+                self.by_name_norm = {}
+                self.systems = []
+                self.meta = {"channel": self.channel, "game_version": "None"}
+                return
+
+        raw = json.loads(path.read_text(encoding="utf-8"))
         self.source = raw.get("source", WIKI_POSITIONS_URL)
+        self.meta = {
+            "channel": self.channel,
+            "game_version": raw.get("game_version") or "4.10.3-LIVE",
+            "wiki_build": raw.get("wiki_build") or "",
+            "synced_at": raw.get("synced_at") or "",
+            "ptu_additions": raw.get("ptu_additions", 0),
+            "is_custom_import": bool(raw.get("is_custom_import", False)),
+        }
         self.locations = raw.get("locations", [])
         self.by_uuid = {loc["uuid"]: loc for loc in self.locations}
         self.by_name_norm = {}
@@ -100,16 +226,15 @@ class StarmapCatalog:
         key = _norm(name)
         if not key:
             return None
+        key = UEX_ALIASES.get(key, key)
         candidates = self.by_name_norm.get(key)
         if not candidates:
-            # Strip common suffixes like " System" or " Orbit"
             for suffix in ("system", "orbit", "station", "harbor"):
                 if key.endswith(suffix):
                     candidates = self.by_name_norm.get(key[: -len(suffix)])
                     if candidates:
                         break
         if not candidates:
-            # Partial substring match across major objects first
             for loc in self.locations:
                 lk = _norm(loc["name"])
                 if key == lk or (len(key) >= 4 and (key in lk or lk in key)):
@@ -124,20 +249,15 @@ class StarmapCatalog:
             for c in candidates:
                 if c.get("system") == sh:
                     return c
-        # Prefer visible / major objects
         candidates_sorted = sorted(
             candidates,
-            key=lambda c: (
-                bool(c.get("hidden")),
-                c.get("type") not in MAJOR_TYPES,
-            ),
+            key=lambda c: (bool(c.get("hidden")), c.get("type") not in MAJOR_TYPES),
         )
         return candidates_sorted[0]
 
     def match_hierarchy(
         self, hierarchy: list[dict[str, str]]
     ) -> dict[str, Any] | None:
-        """Resolve an ActorLocation.hierarchy list (outermost first) to the deepest known starmap node."""
         if not hierarchy:
             return None
         system_hint: str | None = None
@@ -147,7 +267,6 @@ class StarmapCatalog:
                 system_hint = s
                 break
 
-        # Walk from innermost to outermost to find the most specific catalog entry
         for item in reversed(hierarchy):
             for candidate_str in (item.get("display_name"), item.get("id")):
                 hit = self.match_name(candidate_str, system_hint=system_hint)
@@ -160,17 +279,15 @@ class StarmapCatalog:
         b = self.by_uuid.get(uuid_b)
         if not a or not b:
             return None
-        dx = a["x"] - b["x"]
-        dy = a["y"] - b["y"]
-        dz = a["z"] - b["z"]
-        return math.sqrt(dx * dx + dy * dy + dz * dz)
+        return math.sqrt(
+            (a["x"] - b["x"]) ** 2 + (a["y"] - b["y"]) ** 2 + (a["z"] - b["z"]) ** 2
+        )
 
     def get_system_locations(self, system: str) -> list[dict[str, Any]]:
         s = system.lower()
         return [loc for loc in self.locations if loc.get("system") == s]
 
     def get_passport_targets(self) -> dict[str, list[dict[str, Any]]]:
-        """Return curated discoverable targets per system for the Exploration Passport."""
         result: dict[str, list[dict[str, Any]]] = {}
         for s in self.systems:
             items = []
@@ -180,54 +297,234 @@ class StarmapCatalog:
                 t = loc.get("type")
                 if loc.get("hidden") and t != "Anomaly":
                     continue
-                if t in ("Planet", "Moon", "LandingZone", "Manmade", "Anomaly"):
-                    # Skip noisy individual Comm Arrays from the primary passport list
+                if t in (
+                    "Planet",
+                    "Moon",
+                    "LandingZone",
+                    "Manmade",
+                    "Manmade_VisibleOnInteraction",
+                    "Anomaly",
+                ):
                     if loc["name"].startswith("Comm Array "):
                         continue
                     items.append(loc)
+                elif loc.get("data_source") == "uex-ptu":
+                    items.append(loc)
             items.sort(
                 key=lambda x: (
-                    {"Planet": 0, "Moon": 1, "LandingZone": 2, "Manmade": 3, "Anomaly": 4}.get(
-                        x["type"], 9
-                    ),
+                    {
+                        "Planet": 0,
+                        "Moon": 1,
+                        "LandingZone": 2,
+                        "Manmade": 3,
+                        "Manmade_VisibleOnInteraction": 4,
+                        "Outpost": 5,
+                        "Anomaly": 6,
+                    }.get(x["type"], 9),
                     x["name"],
                 )
             )
             result[s] = items
         return result
 
-    async def refresh_from_wiki(self) -> int:
-        async with httpx.AsyncClient(timeout=25.0) as client:
-            resp = await client.get(WIKI_POSITIONS_URL)
-            resp.raise_for_status()
-            payload = resp.json()
-        raw = payload.get("data", [])
-        cleaned = []
-        for x in raw:
-            name = (x.get("name") or "").strip()
-            if not name or name.startswith("<=") or name == "UNINITIALIZED":
-                continue
-            cleaned.append(
-                {
-                    "uuid": x["uuid"],
-                    "name": name,
-                    "type": x.get("type") or "Unknown",
-                    "system": (x.get("system") or "").lower(),
-                    "parent_uuid": x.get("parent_uuid"),
-                    "hidden": bool(x.get("hidden", False)),
-                    "qt_valid": bool(x.get("qt_valid", False)),
-                    "x": float(x.get("x", 0.0)),
-                    "y": float(x.get("y", 0.0)),
-                    "z": float(x.get("z", 0.0)),
-                }
+    async def check_upstream_versions(self) -> dict[str, Any]:
+        """Query UEX Corp & Star Citizen Wiki APIs to confirm current LIVE and PTU versions."""
+        uex_live = ""
+        uex_ptu = ""
+        wiki_live_code = ""
+        wiki_ptu_code = ""
+        wiki_versions: list[dict[str, Any]] = []
+
+        async with httpx.AsyncClient(timeout=15.0, headers={"User-Agent": "StarTrail/0.1"}) as client:
+            try:
+                r_uex = await client.get(UEX_VERSIONS_URL)
+                if r_uex.status_code == 200:
+                    d = r_uex.json().get("data", {})
+                    uex_live = str(d.get("live") or "")
+                    uex_ptu = str(d.get("ptu") or "")
+            except Exception:
+                pass
+
+            try:
+                r_wiki = await client.get(WIKI_VERSIONS_URL)
+                if r_wiki.status_code == 200:
+                    wiki_versions = r_wiki.json().get("data", [])
+                    for v in wiki_versions:
+                        ch = (v.get("channel") or "").lower()
+                        if ch == "live" and not wiki_live_code:
+                            wiki_live_code = v.get("code", "")
+                        elif ch in ("ptu", "eptu", "tech-preview") and not wiki_ptu_code:
+                            wiki_ptu_code = v.get("code", "")
+            except Exception:
+                pass
+
+        live_summary = self.get_channel_summary("live")
+        ptu_summary = self.get_channel_summary("ptu")
+
+        live_aligned = bool(
+            live_summary["available"]
+            and (
+                (wiki_live_code and live_summary.get("wiki_build") == wiki_live_code)
+                or (uex_live and uex_live in live_summary.get("game_version", ""))
             )
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
-            json.dumps(
-                {"source": WIKI_POSITIONS_URL, "count": len(cleaned), "locations": cleaned},
-                separators=(",", ":"),
-            ),
-            encoding="utf-8",
         )
-        self.load()
-        return len(cleaned)
+        ptu_aligned = bool(
+            ptu_summary["available"]
+            and (
+                (wiki_ptu_code and ptu_summary.get("wiki_build") == wiki_ptu_code)
+                or (uex_ptu and uex_ptu in ptu_summary.get("game_version", ""))
+            )
+        )
+
+        self.upstream_versions = {
+            "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "upstream": {
+                "live_version": uex_live or wiki_live_code,
+                "ptu_version": uex_ptu or wiki_ptu_code or "None active",
+                "wiki_live_build": wiki_live_code,
+                "wiki_ptu_build": wiki_ptu_code or None,
+                "wiki_has_ptu_positions": bool(wiki_ptu_code),
+            },
+            "local": {
+                "active_channel": self.channel,
+                "live": {**live_summary, "aligned": live_aligned},
+                "ptu": {**ptu_summary, "aligned": ptu_aligned},
+            },
+        }
+        return self.upstream_versions
+
+    async def refresh_channel(self, channel: str = "live") -> dict[str, Any]:
+        """Refresh either the LIVE or PTU starmap catalog from verified community APIs."""
+        ch = "ptu" if channel == "ptu" else "live"
+        ver_info = await self.check_upstream_versions()
+        up = ver_info["upstream"]
+
+        wiki_build = up["wiki_ptu_build"] if (ch == "ptu" and up["wiki_ptu_build"]) else up["wiki_live_build"]
+        params = {"version": wiki_build} if wiki_build else {}
+
+        async with httpx.AsyncClient(timeout=25.0, headers={"User-Agent": "StarTrail/0.1"}) as client:
+            resp = await client.get(WIKI_POSITIONS_URL, params=params)
+            resp.raise_for_status()
+            cleaned = _normalize_wiki_locations(resp.json().get("data", []))
+
+            ptu_additions = 0
+            source_desc = f"{WIKI_POSITIONS_URL} ({wiki_build or 'default'})"
+
+            # For PTU (when Wiki doesn't yet publish a dedicated PTU DataForge dump),
+            # enrich with any new PTU/recent settlements & stations tracked on UEX Corp API.
+            if ch == "ptu" and not up["wiki_ptu_build"]:
+                by_norm: dict[tuple[str, str], dict[str, Any]] = {
+                    (l["system"], _norm(l["name"])): l for l in cleaned
+                }
+                planets_by_sys: dict[tuple[str, str], dict[str, Any]] = {
+                    (l["system"], _norm(l["name"])): l
+                    for l in cleaned
+                    if l["type"] in ("Planet", "Moon", "Star")
+                }
+                for sys_id, sys_name in UEX_SYSTEM_IDS.items():
+                    star_node = planets_by_sys.get((sys_name, sys_name))
+                    for ep, kind in (("outposts", "Outpost"), ("space_stations", "Manmade"), ("cities", "LandingZone")):
+                        try:
+                            r = await client.get(f"{UEX_BASE_URL}/{ep}", params={"id_star_system": sys_id})
+                            if r.status_code != 200:
+                                continue
+                            rows = r.json().get("data", [])
+                        except Exception:
+                            continue
+                        for row in rows:
+                            if not row.get("is_available"):
+                                continue
+                            rname = (row.get("name") or "").strip()
+                            nk = UEX_ALIASES.get(_norm(rname), _norm(rname))
+                            if not nk or (sys_name, nk) in by_norm:
+                                continue
+                            # Resolve parent moon -> planet -> star
+                            parent = None
+                            for pfield in ("moon_name", "planet_name"):
+                                pn = row.get(pfield)
+                                if pn:
+                                    parent = planets_by_sys.get((sys_name, _norm(pn)))
+                                    if parent:
+                                        break
+                            if not parent:
+                                parent = star_node
+                            if not parent:
+                                continue
+                            radius_m = 420_000.0 if parent["type"] == "Moon" else 950_000.0 if parent["type"] == "Planet" else 18_000_000_000.0
+                            if kind == "Manmade" and parent["type"] in ("Planet", "Moon"):
+                                radius_m *= 1.85
+                            dx, dy, dz = _deterministic_surface_offset(f"{sys_name}:{rname}", radius_m)
+                            uid = f"uex-{sys_name}-{nk}"
+                            entry = {
+                                "uuid": uid,
+                                "name": rname,
+                                "type": kind,
+                                "system": sys_name,
+                                "parent_uuid": parent["uuid"],
+                                "hidden": False,
+                                "qt_valid": True,
+                                "x": parent["x"] + dx,
+                                "y": parent["y"] + dy,
+                                "z": parent["z"] + dz,
+                                "approximate": True,
+                                "data_source": "uex-ptu",
+                            }
+                            cleaned.append(entry)
+                            by_norm[(sys_name, nk)] = entry
+                            ptu_additions += 1
+                source_desc = f"{WIKI_POSITIONS_URL} ({wiki_build}) + UEX Corp {up['ptu_version']}-PTU"
+
+        game_version = (
+            f"{up['ptu_version']}-PTU" if ch == "ptu" and up["ptu_version"] else (wiki_build or f"{up['live_version']}-LIVE")
+        )
+        out_path = self._path_for(ch)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "channel": ch,
+            "game_version": game_version,
+            "wiki_build": wiki_build,
+            "source": source_desc,
+            "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "ptu_additions": ptu_additions,
+            "is_custom_import": False,
+            "count": len(cleaned),
+            "locations": cleaned,
+        }
+        out_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+
+        if self.channel == ch:
+            self.load(ch)
+        return await self.check_upstream_versions()
+
+    def import_custom_positions(
+        self, channel: str, raw_payload: Any, version_label: str = ""
+    ) -> dict[str, Any]:
+        """Import a user-supplied starmap_positions.json (e.g. extracted from local PTU Data.p4k)."""
+        ch = "ptu" if channel == "ptu" else "live"
+        rows = raw_payload.get("data") if isinstance(raw_payload, dict) else raw_payload
+        if isinstance(raw_payload, dict) and rows is None:
+            rows = raw_payload.get("locations")
+        if not isinstance(rows, list) or not rows:
+            raise ValueError("JSON must be a list of locations or an object with 'data' / 'locations'.")
+        cleaned = _normalize_wiki_locations(rows)
+        for loc in cleaned:
+            loc["data_source"] = f"custom-{ch}"
+            loc["approximate"] = False
+
+        out_path = self._path_for(ch)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "channel": ch,
+            "game_version": version_label.strip() or f"Custom {ch.upper()} Import",
+            "wiki_build": version_label.strip(),
+            "source": f"Local Data.p4k / JSON import ({ch.upper()})",
+            "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "ptu_additions": 0,
+            "is_custom_import": True,
+            "count": len(cleaned),
+            "locations": cleaned,
+        }
+        out_path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        if self.channel == ch:
+            self.load(ch)
+        return self.get_channel_summary(ch)

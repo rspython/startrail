@@ -119,10 +119,18 @@
               <span id="hud-armistice" class="dh-pill">OPEN SPACE</span>
               <span id="map-scale-text" class="dh-scale">SCALE —</span>
             </div>
+            <div class="dh-version-line" id="hud-map-version">LIVE · 4.10.3</div>
           </div>
 
           <!-- Floating Bottom-Center Glass Dock -->
           <div class="map-dock">
+            <div class="dock-segment" id="channel-switcher" aria-label="Game channel">
+              <button class="dock-btn active" data-channel="live" title="Switch to LIVE starmap data">LIVE</button>
+              <button class="dock-btn" data-channel="ptu" title="Switch to PTU starmap data">PTU</button>
+            </div>
+
+            <div class="dock-divider"></div>
+
             <div class="dock-segment" id="system-switcher">
               <button class="dock-btn active" data-system="stanton">Stanton</button>
               <button class="dock-btn" data-system="pyro">Pyro</button>
@@ -486,18 +494,42 @@
 
           <div class="settings-section">
             <div class="settings-head">
-              <h2>Starmap Catalog &amp; Local Privacy</h2>
+              <h2>Starmap Versions (LIVE / PTU) &amp; Local Privacy</h2>
               <span id="setup-catalog-count" class="section-hint">—</span>
             </div>
-            <p class="soft-copy">
-              Static 3D coordinates are cached from <code>api.star-citizen.wiki</code>. Your flight sessions, jumps, and Comms passphrase stay exclusively on your machine inside <code>user_data/</code>.
-            </p>
-            <div class="inline-actions" style="margin-top:10px;">
-              <button id="btn-refresh-catalog" class="ghost-btn">Refresh Starmap Catalog</button>
-              <a href="/api/data/export" class="ghost-btn" download="startrail-export.json">Export Logbook JSON</a>
-              <button id="btn-clear-data" class="danger-ghost-btn">Wipe Local Logbook</button>
+            <div class="channel-status-row" id="version-alignment-cards">
+              <div class="channel-item">
+                <div class="eyebrow">LIVE CHANNEL</div>
+                <div id="ver-live-val" class="ch-ver">—</div>
+                <div id="ver-live-sub" class="soft-copy">Checking…</div>
+              </div>
+              <div class="channel-item">
+                <div class="eyebrow">PTU CHANNEL</div>
+                <div id="ver-ptu-val" class="ch-ver">—</div>
+                <div id="ver-ptu-sub" class="soft-copy">Checking…</div>
+              </div>
+            </div>
+            <div class="inline-actions" style="margin-top:12px;">
+              <button id="btn-check-versions" class="ghost-btn">Check Upstream Versions</button>
+              <button id="btn-sync-live" class="ghost-btn">Sync LIVE Data</button>
+              <button id="btn-sync-ptu" class="ghost-btn">Sync PTU Data</button>
+              <label class="ghost-btn" style="cursor:pointer;">
+                Import Custom PTU JSON
+                <input id="inp-import-ptu" type="file" accept=".json" style="display:none;" />
+              </label>
             </div>
             <p id="setup-action-msg" class="soft-copy" style="margin-top:8px;"></p>
+
+            <div class="sub-block">
+              <div class="eyebrow">LOCAL LOGBOOK PRIVACY</div>
+              <p class="soft-copy">
+                Your flight sessions, jumps, and Comms passphrase stay exclusively on your machine inside <code>user_data/</code>.
+              </p>
+              <div class="inline-actions" style="margin-top:10px;">
+                <a href="/api/data/export" class="ghost-btn" download="startrail-export.json">Export Logbook JSON</a>
+                <button id="btn-clear-data" class="danger-ghost-btn">Wipe Local Logbook</button>
+              </div>
+            </div>
           </div>
 
           <div class="settings-section">

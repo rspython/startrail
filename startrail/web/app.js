@@ -13,6 +13,7 @@ let appConfig = null;
 let scenarios = [];
 let messageCatalog = [];
 let currentSystem = "stanton";
+let currentChannel = "live";
 let systemLocations = [];
 let activeView = "starmap";
 let selectedSessionId = null;
@@ -104,10 +105,37 @@ function switchView(viewName) {
     loadPassport();
   } else if (viewName === "copilot") {
     populateVoices();
+  } else if (viewName === "setup") {
+    loadVersionAlignment();
   }
 }
 
 // ── STARMAP ────────────────────────────────────────────────────────────────
+
+function updateChannelBadges(channel, meta) {
+  currentChannel = channel || "live";
+  document.querySelectorAll("#channel-switcher .dock-btn").forEach((b) => {
+    const active = b.dataset.channel === currentChannel;
+    b.classList.toggle("active", active && currentChannel === "live");
+    b.classList.toggle("ptu-active", active && currentChannel === "ptu");
+  });
+  const verStr = meta?.game_version || currentChannel.toUpperCase();
+  const extra = meta?.ptu_additions ? ` · +${meta.ptu_additions} PTU` : "";
+  const vEl = $("hud-map-version");
+  if (vEl) {
+    vEl.textContent = `${currentChannel.toUpperCase()} · ${verStr}${extra}`;
+    vEl.className = `dh-version-line ${currentChannel === "ptu" ? "text-gold" : ""}`;
+  }
+}
+
+async function switchStarmapChannel(channel) {
+  await apiJson("/api/starmap/channel", {
+    method: "POST",
+    body: JSON.stringify({ channel }),
+  });
+  await loadStarmap(currentSystem);
+  if (activeView === "passport") loadPassport();
+}
 
 async function loadStarmap(system) {
   const switched = currentSystem !== system;
@@ -116,6 +144,7 @@ async function loadStarmap(system) {
     b.classList.toggle("active", b.dataset.system === system);
   });
   const data = await apiJson(`/api/starmap?system=${encodeURIComponent(system)}`);
+  updateChannelBadges(data.channel, data.meta);
   systemLocations = data.locations || [];
   starmap.setSystemData(data.system, systemLocations, data.overlay);
   if (switched) {
@@ -125,16 +154,31 @@ async function loadStarmap(system) {
   renderArcsList(data.overlay?.arcs || [], data.system);
 }
 
+function fmtType(t) {
+  return (
+    {
+      Manmade: "Station",
+      Manmade_VisibleOnInteraction: "Station",
+      LandingZone: "Landing Zone",
+      PointOfInterest: "POI",
+      Anomaly: "Jump Point",
+      Asteroid_ValidQT: "Asteroid Base",
+    }[t] || t || "Object"
+  );
+}
+
 function openInspector(loc, visit) {
   $("legs-sheet").classList.add("hidden");
   $("btn-legs-toggle").classList.remove("active");
   const parent = loc.parent_uuid ? starmap.byUuid.get(loc.parent_uuid) : null;
-  $("dossier-type").textContent = `${(loc.system || "").toUpperCase()} · ${(loc.type || "OBJECT").toUpperCase()}`;
+  $("dossier-type").textContent = `${(loc.system || "").toUpperCase()} · ${fmtType(loc.type).toUpperCase()}`;
   $("dossier-title").textContent = loc.name;
+  const coordNote = loc.approximate ? "PTU Orbital Estimate (UEX)" : "Exact 3D DataForge";
   $("dossier-body").innerHTML = `
     <div class="kv-clean"><span>Parent Body</span><strong>${parent ? parent.name : "Primary Star"}</strong></div>
     <div class="kv-clean"><span>Exploration</span><strong class="${visit ? "text-gold" : ""}">${visit ? `Visited (${visit.visit_count}×)` : "Uncharted"}</strong></div>
     <div class="kv-clean"><span>Quantum Marker</span><strong>${loc.qt_valid ? "Valid" : "Non-QT"}</strong></div>
+    <div class="kv-clean"><span>Coordinate Source</span><strong class="${loc.approximate ? "text-gold" : ""}">${coordNote}</strong></div>
     <div class="kv-clean"><span>X Coordinate</span><strong>${(loc.x / 1000).toFixed(0)} km</strong></div>
     <div class="kv-clean"><span>Y Coordinate</span><strong>${(loc.y / 1000).toFixed(0)} km</strong></div>
     <div class="kv-clean"><span>Z Coordinate</span><strong>${(loc.z / 1000).toFixed(0)} km</strong></div>
@@ -195,7 +239,7 @@ function initMapSearch() {
         (m) => `
         <div class="search-item" data-uuid="${m.uuid}">
           <span>${m.name}</span>
-          <span class="search-item-type">${m.type}</span>
+          <span class="search-item-type">${fmtType(m.type)}</span>
         </div>`
       )
       .join("");
@@ -366,7 +410,7 @@ function renderPassportSystem(sys) {
           <span class="world-dot"></span>
           <div style="min-width:0">
             <div class="atlas-name">${loc.name}</div>
-            <div class="atlas-sub">${loc.type}${loc.parent_name ? ` · ${loc.parent_name}` : ""}</div>
+            <div class="atlas-sub">${fmtType(loc.type)}${loc.parent_name ? ` · ${loc.parent_name}` : ""}</div>
           </div>
         </div>
         <span class="atlas-stamp">${loc.visited ? `${loc.visits}×` : "—"}</span>
@@ -653,6 +697,36 @@ function applyTelemetryFrame(frame, mapMeta) {
   }
 }
 
+function renderVersionAlignment(v) {
+  if (!v) return;
+  const up = v.upstream || {};
+  const loc = v.local || {};
+  const live = loc.live || {};
+  const ptu = loc.ptu || {};
+
+  $("ver-live-val").innerHTML = `${live.game_version || "Not synced"} <span class="${live.aligned ? "text-mint" : "text-gold"}">${live.aligned ? "· ALIGNED" : "· UPDATE"}</span>`;
+  $("ver-live-sub").textContent = `Upstream LIVE: ${up.live_version || "?"} (${up.wiki_live_build || "Wiki"}) · ${live.count || 0} nodes`;
+
+  $("ver-ptu-val").innerHTML = `${ptu.game_version || "Not synced"} <span class="${ptu.aligned ? "text-mint" : "text-gold"}">${ptu.aligned ? "· ALIGNED" : "· UPDATE"}</span>`;
+  const ptuNote = ptu.is_custom_import
+    ? "Custom local Data.p4k import"
+    : up.wiki_has_ptu_positions
+      ? `Exact Wiki PTU dump (${up.wiki_ptu_build})`
+      : `Wiki base + ${ptu.ptu_additions || 0} UEX PTU nodes (import PTU JSON for exact surface XYZ)`;
+  $("ver-ptu-sub").textContent = `Upstream PTU: ${up.ptu_version || "None"} · ${ptu.count || 0} nodes · ${ptuNote}`;
+
+  $("setup-catalog-count").textContent = `ACTIVE: ${(loc.active_channel || "live").toUpperCase()}`;
+}
+
+async function loadVersionAlignment() {
+  try {
+    const v = await apiJson("/api/starmap/versions");
+    renderVersionAlignment(v);
+  } catch (err) {
+    $("setup-action-msg").textContent = `Version check offline: ${err.message}`;
+  }
+}
+
 // ── SETUP VIEW ─────────────────────────────────────────────────────────────
 
 function renderSetup() {
@@ -761,6 +835,9 @@ async function init() {
     $("btn-legs-toggle").classList.remove("active");
   };
 
+  document.querySelectorAll("#channel-switcher .dock-btn").forEach((btn) => {
+    btn.onclick = () => switchStarmapChannel(btn.dataset.channel);
+  });
   document.querySelectorAll("#system-switcher .dock-btn").forEach((btn) => {
     btn.onclick = () => loadStarmap(btn.dataset.system);
   });
@@ -887,16 +964,54 @@ async function init() {
     renderSetup();
   };
 
-  $("btn-refresh-catalog").onclick = async () => {
-    $("setup-action-msg").textContent = "Refreshing starmap coordinates from api.star-citizen.wiki…";
+  $("btn-check-versions").onclick = async () => {
+    $("setup-action-msg").textContent = "Checking current LIVE & PTU versions from UEX Corp and Star Citizen Wiki…";
+    await loadVersionAlignment();
+    $("setup-action-msg").textContent = "Version alignment check complete.";
+  };
+
+  $("btn-sync-live").onclick = async () => {
+    $("setup-action-msg").textContent = "Syncing LIVE starmap catalog from Star Citizen Wiki…";
     try {
-      const res = await apiJson("/api/starmap/refresh", { method: "POST" });
-      $("setup-catalog-count").textContent = `${res.count} locations`;
-      $("setup-action-msg").textContent = `Updated catalog: ${res.count} locations across ${res.systems.join(", ").toUpperCase()}.`;
+      const res = await apiJson("/api/starmap/refresh?channel=live", { method: "POST" });
+      renderVersionAlignment(res.versions);
+      $("setup-action-msg").textContent = "LIVE starmap catalog synced and verified.";
       loadStarmap(currentSystem);
     } catch (err) {
-      $("setup-action-msg").textContent = `Refresh failed: ${err.message}`;
+      $("setup-action-msg").textContent = `LIVE sync failed: ${err.message}`;
     }
+  };
+
+  $("btn-sync-ptu").onclick = async () => {
+    $("setup-action-msg").textContent = "Syncing PTU starmap catalog (Wiki DataForge + UEX Corp PTU)…";
+    try {
+      const res = await apiJson("/api/starmap/refresh?channel=ptu", { method: "POST" });
+      renderVersionAlignment(res.versions);
+      $("setup-action-msg").textContent = "PTU starmap catalog synced and verified.";
+      loadStarmap(currentSystem);
+    } catch (err) {
+      $("setup-action-msg").textContent = `PTU sync failed: ${err.message}`;
+    }
+  };
+
+  $("inp-import-ptu").onchange = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    $("setup-action-msg").textContent = `Importing ${file.name} into PTU catalog…`;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const res = await apiJson("/api/starmap/import", {
+        method: "POST",
+        body: JSON.stringify({ channel: "ptu", version_label: file.name.replace(/\.json$/i, ""), payload: parsed }),
+      });
+      $("setup-action-msg").textContent = `Imported ${res.summary.count} locations into PTU channel.`;
+      await switchStarmapChannel("ptu");
+      await loadVersionAlignment();
+    } catch (err) {
+      $("setup-action-msg").textContent = `Import failed: ${err.message}`;
+    }
+    e.target.value = "";
   };
 
   $("btn-clear-data").onclick = async () => {
