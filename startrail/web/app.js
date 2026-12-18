@@ -152,7 +152,7 @@ async function loadStarmap(system) {
     starmap.selectedUuid = null;
     $("map-inspector").classList.add("hidden");
   }
-  renderArcsList(data.overlay?.arcs || [], data.system);
+  renderArcsList(data.overlay?.arcs || [], data.overlay?.tracks || [], data.system);
 }
 
 function fmtType(t) {
@@ -191,28 +191,67 @@ function openInspector(loc, visit) {
   $("map-inspector").classList.remove("hidden");
 }
 
-function renderArcsList(arcs, system) {
-  const filtered = arcs.filter((a) => (a.system_name || "").toLowerCase() === system);
-  $("map-arc-count").textContent = String(filtered.length);
+function renderArcsList(arcs, tracks, system) {
+  const filteredArcs = (arcs || []).filter((a) => (a.system_name || "").toLowerCase() === system);
+  const filteredTracks = (tracks || []).filter((t) => (t.system_name || "").toLowerCase() === system);
+  $("map-arc-count").textContent = String(filteredArcs.length + filteredTracks.length);
   const el = $("map-arcs-list");
-  if (!filtered.length) {
-    el.innerHTML = `<div class="soft-copy" style="padding:10px 4px;">No Quantum legs logged in ${system.toUpperCase()} yet.</div>`;
+  if (!filteredArcs.length && !filteredTracks.length) {
+    el.innerHTML = `<div class="soft-copy" style="padding:10px 4px;">No Quantum legs or planetary tracks logged in ${system.toUpperCase()} yet.</div>`;
     return;
   }
-  el.innerHTML = filtered
-    .slice(0, 24)
-    .map(
-      (a) => `
-      <div class="arc-row" data-dest="${a.dest_uuid || ""}">
-        <div class="arc-route">${a.origin_name} → ${a.dest_name}</div>
-        <div class="arc-meta">
-          <span class="text-holo">${formatDistance(a.total_distance_m)}</span>
-          <span>${a.count}× · ${fmtClock(a.last_jump_ms)}</span>
-        </div>
-      </div>`
-    )
-    .join("");
-  el.querySelectorAll(".arc-row").forEach((row) => {
+
+  let html = "";
+  if (filteredTracks.length) {
+    html += `<div class="eyebrow" style="padding:6px 10px 4px;">PLANETARY FLIGHT TRACKS</div>`;
+    html += filteredTracks
+      .slice(-8)
+      .reverse()
+      .map(
+        (tr) => `
+        <div class="arc-row" data-track-anchor="${tr.anchor_uuid || ""}">
+          <div class="arc-route">${tr.location_name || "Surface Flight"}</div>
+          <div class="arc-meta">
+            <span class="text-mint">${tr.ship_name || "Craft"} · ${tr.points?.length || 0} pts</span>
+            <span>Zoom Track →</span>
+          </div>
+        </div>`
+      )
+      .join("");
+  }
+
+  if (filteredArcs.length) {
+    html += `<div class="eyebrow" style="padding:10px 10px 4px;">QUANTUM JUMPS</div>`;
+    html += filteredArcs
+      .slice(0, 16)
+      .map(
+        (a) => `
+        <div class="arc-row" data-dest="${a.dest_uuid || ""}">
+          <div class="arc-route">${a.origin_name} → ${a.dest_name}</div>
+          <div class="arc-meta">
+            <span class="text-holo">${formatDistance(a.total_distance_m)}</span>
+            <span>${a.count}× · ${fmtClock(a.last_jump_ms)}</span>
+          </div>
+        </div>`
+      )
+      .join("");
+  }
+
+  el.innerHTML = html;
+  const revTracks = filteredTracks.slice(-8).reverse();
+  el.querySelectorAll("[data-track-anchor]").forEach((row, idx) => {
+    row.onclick = () => {
+      const tr = revTracks[idx];
+      if (tr) {
+        starmap.focusTrack(tr);
+        $("legs-sheet").classList.add("hidden");
+        $("btn-legs-toggle").classList.remove("active");
+      } else if (row.dataset.trackAnchor) {
+        starmap.focusLocation(row.dataset.trackAnchor, 28);
+      }
+    };
+  });
+  el.querySelectorAll("[data-dest]").forEach((row) => {
     row.onclick = () => {
       if (row.dataset.dest) starmap.focusLocation(row.dataset.dest);
     };
@@ -677,7 +716,7 @@ function applyTelemetryFrame(frame, mapMeta) {
       apiJson(`/api/starmap?system=${encodeURIComponent(currentSystem)}`)
         .then((d) => {
           starmap.setOverlay(d.overlay);
-          renderArcsList(d.overlay?.arcs || [], d.system);
+          renderArcsList(d.overlay?.arcs || [], d.overlay?.tracks || [], d.system);
         })
         .catch(() => {});
     }
@@ -779,13 +818,17 @@ function renderSetup() {
     .join("");
   cardsEl.querySelectorAll(".scenario-card").forEach((btn) => {
     btn.onclick = async () => {
+      const scenId = btn.dataset.scen;
+      if (scenId === "nyx_ptu_tour" && currentChannel !== "ptu") {
+        await switchStarmapChannel("ptu");
+      }
       const res = await apiJson("/api/connection", {
         method: "POST",
-        body: JSON.stringify({ mode: "simulator", simulator_scenario: btn.dataset.scen }),
+        body: JSON.stringify({ mode: "simulator", simulator_scenario: scenId }),
       });
       appConfig = res.config;
       renderSetup();
-      const scenObj = scenarios.find((s) => s.id === btn.dataset.scen);
+      const scenObj = scenarios.find((s) => s.id === scenId);
       if (scenObj && scenObj.system !== currentSystem) loadStarmap(scenObj.system);
     };
   });
@@ -836,6 +879,10 @@ async function init() {
     const armed = audio.arm(!audio.armed);
     armBtn.classList.toggle("armed", armed);
     $("audio-arm-label").textContent = armed ? "Voice Armed" : "Arm Voice";
+  };
+  audio.onDisarmCallback = () => {
+    armBtn.classList.remove("armed");
+    $("audio-arm-label").textContent = "Arm Voice";
   };
 
   audio.onVoicesChanged(() => populateVoices());

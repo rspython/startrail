@@ -15,6 +15,13 @@ from startrail.catalog import StarmapCatalog
 
 
 SCENARIOS: dict[str, dict[str, str]] = {
+    "nyx_ptu_tour": {
+        "id": "nyx_ptu_tour",
+        "name": "Nyx I PTU Approach & Planetary Patrol",
+        "subtitle": "PSS Delta → Nyx I → Shubin FOE-759 → 35 km Atmospheric Loop & GPWS Landing",
+        "system": "nyx",
+        "ship": "RSI Zeus Mk II ES",
+    },
     "stanton_cargo": {
         "id": "stanton_cargo",
         "name": "Stanton Cargo Run",
@@ -599,6 +606,219 @@ def _build_gpws_lowfly_frame(t: float, seq: int, catalog: StarmapCatalog) -> dic
     return f
 
 
+def _build_nyx_ptu_tour_frame(t: float, seq: int, catalog: StarmapCatalog) -> dict:
+    """76-second Nyx PTU exploration loop:
+    PSS Delta (Keeger Belt) -> QT to Nyx I -> Spline Jump to Shubin Complex FOE-759 ->
+    35 km curved atmospheric flight around Nyx I -> smooth GPWS touchdown.
+    """
+    phase_t = t % 76.0
+    uec = 1_640_200
+    contract = {
+        "revision": 1,
+        "contract_id": "nyx_survey_500",
+        "title": "Nyx I Atmospheric Survey & Outpost Recon",
+        "giver_name": "People's Alliance Logistics",
+        "objective": "Survey ridge corridor from Shubin Complex FOE-759 toward Nam's Hub",
+        "objectives_completed": 1 if phase_t < 62.0 else 2,
+        "objectives_total": 2,
+        "ends_at_unix_ms": None,
+    }
+
+    if phase_t < 7.0:
+        # Phase 1: Undock from People's Service Station Delta in Keeger Belt & spool QT
+        p = phase_t / 7.0
+        f = _base_frame(
+            seq,
+            ship_name="RSI Zeus Mk II ES",
+            ship_class="RSI_Zeus_ES",
+            manufacturer="Roberts Space Industries",
+            hierarchy=_hier(("nyx", "Nyx"), ("pss_delta", "People's Service Station Delta")),
+            jurisdiction="People's Alliance",
+            armistice=p < 0.55,
+            uec=uec,
+            shard="EU-PTU-500-01",
+        )
+        v = f["vehicle"]
+        v["is_landed"] = p < 0.2
+        v["gear"] = "DEPLOYED" if p < 0.35 else "RETRACTED"
+        v["speed"] = 0.0 if p < 0.2 else round(80.0 + p * 180.0, 1)
+        v["heading"] = 18.0
+        v["quantum"] = {
+            "state": "ALIGNING" if p > 0.35 else "IDLE",
+            "spool_ratio": round(min(1.0, max(0.0, (p - 0.3) * 1.6)), 3),
+            "calibration_ratio": round(min(1.0, max(0.0, (p - 0.35) * 1.55)), 3),
+            "destination": {"id": "nyx_i", "display_name": "Nyx I"},
+            "eta_seconds": None,
+            "remaining_distance_m": 45_700_000_000.0,
+        }
+        f["actor"]["contract"] = contract
+        return f
+
+    if phase_t < 19.0:
+        # Phase 2: Quantum Jump PSS Delta -> Nyx I (45.7 Gm across Keeger Belt & Glaciem Ring)
+        p = (phase_t - 7.0) / 12.0
+        total_m = 45_700_000_000.0
+        f = _base_frame(
+            seq,
+            ship_name="RSI Zeus Mk II ES",
+            ship_class="RSI_Zeus_ES",
+            manufacturer="Roberts Space Industries",
+            hierarchy=_hier(("nyx", "Nyx")),
+            jurisdiction=None,
+            armistice=False,
+            uec=uec,
+            shard="EU-PTU-500-01",
+        )
+        v = f["vehicle"]
+        v["speed"] = 240_000_000.0
+        v["quantum_fuel"] = round(0.92 - p * 0.16, 4)
+        v["heading"] = 18.0
+        v["quantum"] = {
+            "state": "TRAVELING",
+            "spool_ratio": 1.0,
+            "calibration_ratio": 1.0,
+            "destination": {"id": "nyx_i", "display_name": "Nyx I"},
+            "eta_seconds": round(max(0.0, 12.0 * (1.0 - p)), 1),
+            "remaining_distance_m": round(max(0.0, total_m * (1.0 - p)), 1),
+        }
+        f["actor"]["contract"] = contract
+        return f
+
+    if phase_t < 27.0:
+        # Phase 3: Arrive in Nyx I orbit & Orbital Spline Jump down to Shubin Complex FOE-759
+        p = (phase_t - 19.0) / 8.0
+        in_spline = p > 0.35
+        sp = max(0.0, (p - 0.35) / 0.65)
+        f = _base_frame(
+            seq,
+            ship_name="RSI Zeus Mk II ES",
+            ship_class="RSI_Zeus_ES",
+            manufacturer="Roberts Space Industries",
+            hierarchy=_hier(("nyx", "Nyx"), ("nyx_i", "Nyx I")),
+            jurisdiction=None,
+            armistice=False,
+            uec=uec,
+            shard="EU-PTU-500-01",
+        )
+        v = f["vehicle"]
+        v["quantum_fuel"] = round(0.76 - sp * 0.02, 4)
+        v["speed"] = 160.0 if not in_spline else 18_000_000.0
+        v["heading"] = 142.0
+        v["quantum"] = {
+            "state": "TRAVELING" if in_spline else "ALIGNING",
+            "spool_ratio": 1.0,
+            "calibration_ratio": 1.0 if in_spline else round(min(1.0, p * 2.8), 3),
+            "destination": {"id": "shubin_foe_759", "display_name": "Shubin Complex FOE-759"},
+            "eta_seconds": round((1.0 - sp) * 5.2, 1) if in_spline else None,
+            "remaining_distance_m": round((1.0 - sp) * 1_450_000.0, 1) if in_spline else 1_450_000.0,
+        }
+        f["actor"]["contract"] = contract
+        return f
+
+    if phase_t < 64.0:
+        # Phase 4: Extended planetary atmospheric flight around Nyx I (37s, ~35 km curved aviation path!)
+        # Curves gracefully East -> South-East -> West -> North-West loop, climbs & descends cleanly
+        dt = phase_t - 27.0  # 0 .. 37s
+        p = dt / 37.0
+
+        # Smooth sweeping S-curve aviation patrol (~12 km span across Nyx I ridges, START -> LDG well separated!)
+        if dt < 24.0:
+            lp = dt / 24.0
+            hdg = (42.0 + math.sin(lp * math.pi * 1.65) * 78.0 + lp * 48.0) % 360.0
+            # Altitude profile: descends from 3400m -> low canyon pass at 320m -> climbs to 2600m -> approach 900m
+            ragl = 320.0 + 2600.0 * ((1.0 - lp) ** 1.9) + 1950.0 * math.sin(lp * math.pi * 1.5) ** 2
+            vsi = -32.0 * (1.0 - lp) + math.cos(lp * math.pi * 3.0) * 32.0
+            spd = 420.0 - lp * 90.0 + math.sin(lp * math.pi * 2.0) * 55.0
+            gear_down = False
+            landed = False
+        else:
+            # Final 13s smooth GPWS landing flare: 900m -> 0m (clean 500, 200, 100, 50, 30, 20, 10!)
+            fp = (dt - 24.0) / 13.0
+            hdg = (112.0 + fp * 35.0) % 360.0
+            ragl = max(0.0, 900.0 * ((1.0 - fp) ** 1.85))
+            vsi = -900.0 * 1.85 * (max(0.01, 1.0 - fp) ** 0.85) / 13.0 if ragl > 1.0 else 0.0
+            spd = max(0.0, 185.0 * (1.0 - fp))
+            gear_down = ragl < 260.0
+            landed = ragl < 1.2
+
+        f = _base_frame(
+            seq,
+            ship_name="RSI Zeus Mk II ES",
+            ship_class="RSI_Zeus_ES",
+            manufacturer="Roberts Space Industries",
+            hierarchy=_hier(
+                ("nyx", "Nyx"),
+                ("nyx_i", "Nyx I"),
+                ("shubin_foe_759", "Shubin Complex FOE-759"),
+            ),
+            jurisdiction=None,
+            armistice=False,
+            uec=uec,
+            shard="EU-PTU-500-01",
+        )
+        v = f["vehicle"]
+        v["master_mode"] = "SCM"
+        v["is_landed"] = landed
+        v["gear"] = "DEPLOYED" if gear_down else "RETRACTED"
+        v["vtol"] = "DEPLOYED" if ragl < 220.0 else "RETRACTED"
+        v["speed"] = 0.0 if landed else round(spd, 1)
+        v["altitude"] = round(ragl + 380.0, 1)
+        v["radar_altitude"] = 0.0 if landed else round(ragl, 1)
+        v["vsi"] = 0.0 if landed else round(vsi, 1)
+        v["atmospheric_density"] = round(0.78 + (1.0 - min(1.0, ragl / 5000.0)) * 0.42, 3)
+        v["heading"] = round(hdg, 1)
+        v["hydrogen_fuel"] = round(0.91 - p * 0.08, 4)
+        v["quantum_fuel"] = 0.74
+        v["g_force"] = round(1.0 + abs(math.sin(p * 6.0)) * 1.8, 2)
+        v["g_peak"] = 3.1
+        f["actor"]["vitals"]["gravity"] = 0.86
+        f["actor"]["environment"] = {
+            "external_temp_c": -48.5,
+            "radiation_rate": 0.04,
+            "breathable": False,
+        }
+        f["actor"]["contract"] = contract
+        return f
+
+    # Phase 5: Landed at Shubin Complex FOE-759 on Nyx I (+62,000 aUEC survey payout!)
+    on_foot = phase_t > 69.0
+    f = _base_frame(
+        seq,
+        ship_name="RSI Zeus Mk II ES",
+        ship_class="RSI_Zeus_ES",
+        manufacturer="Roberts Space Industries",
+        hierarchy=_hier(
+            ("nyx", "Nyx"),
+            ("nyx_i", "Nyx I"),
+            ("shubin_foe_759", "Shubin Complex FOE-759"),
+        ),
+        jurisdiction=None,
+        armistice=False,
+        uec=uec + 62_000,
+        shard="EU-PTU-500-01",
+    )
+    f["actor"]["locomotion"] = "ON_FOOT" if on_foot else "SEATED"
+    f["actor"]["vitals"]["gravity"] = 0.86
+    f["actor"]["environment"] = {
+        "external_temp_c": -48.5,
+        "radiation_rate": 0.04,
+        "breathable": False,
+    }
+    if 69.0 <= phase_t < 69.1:
+        f["events"] = ["ACTOR_LEAVE_SEAT"]
+    v = f["vehicle"]
+    v["is_landed"] = True
+    v["gear"] = "DEPLOYED"
+    v["vtol"] = "DEPLOYED"
+    v["altitude"] = 380.0
+    v["radar_altitude"] = 0.0
+    v["hydrogen_fuel"] = 0.83
+    v["quantum_fuel"] = 0.74
+    if on_foot:
+        f["vehicle"] = None
+    return f
+
+
 async def stream_simulated_telemetry(
     get_scenario: callable,
     catalog: StarmapCatalog,
@@ -616,7 +836,9 @@ async def stream_simulated_telemetry(
             last_scenario = scenario
         elapsed = time.monotonic() - start_t
 
-        if scenario == "pyro_sortie":
+        if scenario == "nyx_ptu_tour":
+            frame = _build_nyx_ptu_tour_frame(elapsed, seq, catalog)
+        elif scenario == "pyro_sortie":
             frame = _build_pyro_sortie_frame(elapsed, seq, catalog)
         elif scenario == "gpws_lowfly":
             frame = _build_gpws_lowfly_frame(elapsed, seq, catalog)

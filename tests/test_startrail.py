@@ -11,7 +11,12 @@ from startrail.config import CoPilotConfig
 from startrail.copilot import CoPilotEngine
 from startrail.models import proto_to_frame
 from startrail.proto import api_pb2, types_pb2
-from startrail.simulator import _build_gpws_lowfly_frame, _build_pyro_sortie_frame, _build_stanton_cargo_frame
+from startrail.simulator import (
+    _build_gpws_lowfly_frame,
+    _build_nyx_ptu_tour_frame,
+    _build_pyro_sortie_frame,
+    _build_stanton_cargo_frame,
+)
 from startrail.storage import FlightRecorder
 
 
@@ -185,6 +190,19 @@ def test_flight_recorder_sqlite_persistence(tmp_path: Path) -> None:
 
     recorder.clear_all_data()
     assert recorder.list_sessions() == []
+
+    # Verify Nyx PTU scenario records planetary aviation track anchored to Shubin Complex FOE-759
+    ptu_catalog = StarmapCatalog(channel="ptu")
+    ptu_rec = FlightRecorder(ptu_catalog, db_path=tmp_path / "nyx_ptu.db")
+    for i in range(74 * 5):
+        frame = _build_nyx_ptu_tour_frame(i * 0.2, i + 1, ptu_catalog)
+        frame["timestamp_ms"] = base_ms + i * 200
+        ptu_rec.ingest(frame)
+    nyx_overlay = ptu_rec.get_map_overlay_data()
+    assert any(a["dest_name"] == "Nyx I" for a in nyx_overlay["arcs"])
+    assert len(nyx_overlay["tracks"]) >= 1
+    assert any(tr["location_name"] == "Shubin Complex FOE-759" and len(tr["points"]) > 15 for tr in nyx_overlay["tracks"])
+    ptu_rec.close()
     recorder.close()
 
 

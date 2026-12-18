@@ -284,12 +284,12 @@ html, body {
   position: absolute;
   left: 24px;
   bottom: 84px;
-  width: 240px;
+  width: 248px;
   display: flex;
   flex-direction: column;
   gap: 14px;
   pointer-events: none;
-  text-shadow: 0 2px 12px rgba(2, 6, 12, 0.9);
+  text-shadow: 0 2px 14px rgba(2, 6, 12, 0.96);
   z-index: 12;
 }
 
@@ -337,7 +337,7 @@ html, body {
   font-family: var(--font-mono);
   font-size: 9.5px;
   letter-spacing: 0.14em;
-  color: var(--ink-mute);
+  color: var(--ink-soft);
 }
 .dh-v {
   font-family: var(--font-mono);
@@ -404,13 +404,13 @@ html, body {
   color: var(--mint);
 }
 .dh-scale {
-  color: var(--ink-mute);
+  color: var(--ink-soft);
 }
 .dh-version-line {
   font-family: var(--font-mono);
   font-size: 9.5px;
   letter-spacing: 0.1em;
-  color: var(--ink-mute);
+  color: var(--ink-soft);
   margin-top: -6px;
 }
 

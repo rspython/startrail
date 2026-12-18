@@ -35,11 +35,11 @@ MESSAGE_CATALOG: list[dict[str, Any]] = [
     {"key": "alt_10", "group": "gpws_alt", "label": "10m AGL", "sample": "Ten.", "tone": "gpws_tick", "severity": "info", "default": True},
     {"key": "touchdown", "group": "gpws_alt", "label": "Touchdown", "sample": "Touchdown.", "tone": "info_pip", "severity": "info", "default": True},
     # Terrain & Approach
-    {"key": "pull_up", "group": "terrain", "label": "Pull Up (Terrain)", "sample": "Pull up! Pull up!", "tone": "whoop_pullup", "severity": "critical", "default": True},
+    {"key": "pull_up", "group": "terrain", "label": "Pull Up (Terrain)", "sample": "Pull up.", "tone": "whoop_pullup", "severity": "critical", "default": True},
     {"key": "sink_rate", "group": "terrain", "label": "Sink Rate", "sample": "Sink rate.", "tone": "sink_rate", "severity": "warning", "default": True},
     {"key": "too_low_gear", "group": "terrain", "label": "Too Low, Gear", "sample": "Too low, gear.", "tone": "master_warning", "severity": "warning", "default": True},
     # Combat & Ship Systems
-    {"key": "missile", "group": "combat", "label": "Missile Lock", "sample": "Missile! Missile!", "tone": "missile", "severity": "critical", "default": True},
+    {"key": "missile", "group": "combat", "label": "Missile Lock", "sample": "Missile.", "tone": "missile", "severity": "critical", "default": True},
     {"key": "hull_hit", "group": "combat", "label": "Hull Impact", "sample": "Hull impact.", "tone": "master_caution", "severity": "warning", "default": True},
     {"key": "shield_quadrant", "group": "combat", "label": "Quadrant Shield Critical", "sample": "Front shield critical.", "tone": "master_caution", "severity": "warning", "default": True},
     {"key": "countermeasures", "group": "combat", "label": "Countermeasures Low", "sample": "Countermeasures low.", "tone": "master_caution", "severity": "caution", "default": True},

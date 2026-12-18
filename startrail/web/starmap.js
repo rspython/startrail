@@ -1,8 +1,9 @@
 /**
- * StarTrail Interactive 2.5D/3D Holographic Starmap Renderer.
- * Full-bleed MobiGlas-inspired celestial projection: deep cosmic gradient, concentric
- * astronomical range rings, 3D-shaded planets with atmospheric limb glow, luminous golden
- * flight trails, and semantic zoom down to surface outposts.
+ * StarTrail Interactive 2.5D/3D Holographic Starmap & Planetary Aviation Telemetry Renderer.
+ *
+ * Scales continuously from 60 Gm star-system view -> true-radius 3D wireframe planet globes
+ * (with lat/lon graticule, orbital markers, surface outposts) -> 20 m/px local aviation scale
+ * showing altitude-colored 3D flight path ribbons, ground-track shadows, and drop-stems.
  */
 
 const SYSTEM_DEFAULT_SCALE = {
@@ -11,7 +12,6 @@ const SYSTEM_DEFAULT_SCALE = {
   nyx: 1.58e8,
 };
 
-// Known iconic asteroid rings/belts (radius in meters around star origin)
 const SYSTEM_BELTS = {
   stanton: [{ name: "Aaron Halo", radius: 15.5e9, width: 1.2e9, color: "rgba(130, 178, 215, 0.14)" }],
   nyx: [
@@ -21,12 +21,67 @@ const SYSTEM_BELTS = {
   pyro: [{ name: "Akiro Cluster", radius: 28.0e9, width: 1.8e9, color: "rgba(232, 136, 92, 0.12)" }],
 };
 
+// Real physical Star Citizen body radii in meters
+const BODY_RADII_M = {
+  hurston: 1_000_000,
+  crusader: 7_450_000,
+  arccorp: 800_000,
+  microtech: 1_000_000,
+  aberdeen: 274_000,
+  arial: 344_000,
+  ita: 325_000,
+  magda: 340_000,
+  cellin: 260_000,
+  daymar: 295_000,
+  yela: 313_000,
+  lyria: 223_000,
+  wala: 283_000,
+  calliope: 240_000,
+  clio: 337_000,
+  euterpe: 213_000,
+  "pyro i": 720_000,
+  monox: 920_000,
+  bloom: 1_050_000,
+  "pyro iv": 1_050_000,
+  "pyro v": 4_200_000,
+  terminus: 1_100_000,
+  adir: 270_000,
+  fairo: 290_000,
+  fuego: 240_000,
+  ignis: 310_000,
+  vatra: 280_000,
+  vuur: 260_000,
+  "nyx i": 950_000,
+  "nyx ii": 1_100_000,
+  "nyx iii": 2_600_000,
+};
+
 export function formatDistance(meters) {
   const m = Math.abs(meters || 0);
   if (m >= 1e9) return `${(m / 1e9).toFixed(2)} Gm`;
   if (m >= 1e6) return `${(m / 1e6).toFixed(1)} Mm`;
   if (m >= 1e3) return `${(m / 1e3).toFixed(1)} km`;
   return `${Math.round(m)} m`;
+}
+
+function norm3(x, y, z) {
+  const len = Math.hypot(x, y, z) || 1;
+  return [x / len, y / len, z / len];
+}
+
+function cross3(a, b) {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+function altColor(ragl) {
+  if (ragl == null) return "#52C8FF";
+  if (ragl < 450) return "#4DE0A5"; // low approach / landing
+  if (ragl < 1800) return "#F4B860"; // mid-altitude cruise
+  return "#52C8FF"; // high-altitude flight
 }
 
 export class StarmapCanvas {
@@ -41,6 +96,7 @@ export class StarmapCanvas {
     this.byUuid = new Map();
     this.visitedMap = new Map();
     this.arcs = [];
+    this.tracks = [];
     this.liveMeta = null;
     this.liveFrame = null;
 
@@ -56,7 +112,7 @@ export class StarmapCanvas {
       cx: 0,
       cy: 0,
       cz: 0,
-      mpp: 1.05e8,
+      mpp: 1.15e8,
       yaw: 0.24,
       tilt: 0.68,
     };
@@ -83,6 +139,13 @@ export class StarmapCanvas {
 
   destroy() {
     cancelAnimationFrame(this._raf);
+  }
+
+  _bodyRadiusM(loc) {
+    if (!loc) return 900_000;
+    const key = (loc.name || "").toLowerCase();
+    if (BODY_RADII_M[key]) return BODY_RADII_M[key];
+    return loc.type === "Moon" ? 280_000 : 950_000;
   }
 
   setSystemData(system, locations, overlay) {
@@ -117,6 +180,7 @@ export class StarmapCanvas {
       }
     }
     this.arcs = (overlay && overlay.arcs) || [];
+    this.tracks = (overlay && overlay.tracks) || [];
   }
 
   setLiveTelemetry(frame, mapMeta) {
@@ -144,13 +208,46 @@ export class StarmapCanvas {
         this.targetCam.cx = pos.x;
         this.targetCam.cy = pos.y;
         this.targetCam.cz = pos.z;
+        // If actively flying on a planet surface, smoothly zoom into local aviation track scale!
+        if (pos.onSurface && this.targetCam.mpp > 1200) {
+          this.targetCam.mpp = 220;
+        }
       }
     }
   }
 
   resetCamera() {
-    const mpp = SYSTEM_DEFAULT_SCALE[this.system] || 1.1e8;
+    const mpp = SYSTEM_DEFAULT_SCALE[this.system] || 1.2e8;
     this.targetCam = { cx: 0, cy: 0, cz: 0, mpp, yaw: 0.24, tilt: 0.68 };
+  }
+
+  focusTrack(track) {
+    if (!track || !track.anchor_uuid || !track.points || track.points.length < 2) return;
+    const anchor = this.byUuid.get(track.anchor_uuid);
+    if (!anchor) return;
+    const body = track.body_uuid ? this.byUuid.get(track.body_uuid) : null;
+    const tf = this._tangentFrame(anchor, body);
+
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (const pt of track.points) {
+      const dx = pt.dx_m || 0;
+      const dy = pt.dy_m || 0;
+      if (dx < minX) minX = dx;
+      if (dx > maxX) maxX = dx;
+      if (dy < minY) minY = dy;
+      if (dy > maxY) maxY = dy;
+    }
+    const midDx = (minX + maxX) * 0.5;
+    const midDy = (minY + maxY) * 0.5;
+    const spanM = Math.max(800, maxX - minX, maxY - minY);
+    const centerWorld = this._localToWorld(tf, midDx, midDy, 0).surface;
+
+    this.selectedUuid = track.anchor_uuid;
+    this.targetCam.cx = centerWorld[0];
+    this.targetCam.cy = centerWorld[1];
+    this.targetCam.cz = centerWorld[2];
+    this.targetCam.tilt = 0.52; // crisp 3D aviation oblique angle so altitude drop-stems stand out!
+    this.targetCam.mpp = Math.max(4, spanM / 460);
   }
 
   focusLocation(uuid, zoomFactor = null) {
@@ -163,13 +260,17 @@ export class StarmapCanvas {
     if (zoomFactor !== null) {
       this.targetCam.mpp = zoomFactor;
     } else if (loc.type === "Star") {
-      this.targetCam.mpp = SYSTEM_DEFAULT_SCALE[this.system] || 1.1e8;
+      this.targetCam.mpp = SYSTEM_DEFAULT_SCALE[this.system] || 1.2e8;
     } else if (loc.type === "Planet") {
-      this.targetCam.mpp = 3.0e5;
+      // Frame the planet as a generous ~260px diameter 3D holographic globe!
+      this.targetCam.mpp = Math.max(4500, this._bodyRadiusM(loc) / 130);
     } else if (loc.type === "Moon") {
-      this.targetCam.mpp = 8.0e4;
+      this.targetCam.mpp = Math.max(1800, this._bodyRadiusM(loc) / 115);
+    } else if (loc.type === "Outpost" || loc.type === "LandingZone" || loc.type === "PointOfInterest") {
+      // Zoom right down to local aviation scale so surface tracks & settlements are crystal clear
+      this.targetCam.mpp = 180;
     } else {
-      this.targetCam.mpp = 1.6e4;
+      this.targetCam.mpp = 4500;
     }
     this.onSelect(loc, this.visitedMap.get(uuid) || null);
   }
@@ -210,13 +311,13 @@ export class StarmapCanvas {
         this._drag.y = e.clientY;
 
         if (this._drag.isTilt) {
-          this.targetCam.yaw += dx * 0.006;
-          this.targetCam.tilt = Math.max(0.24, Math.min(1.0, this.targetCam.tilt + dy * 0.004));
+          this.targetCam.yaw += dx * 0.0065;
+          this.targetCam.tilt = Math.max(0.18, Math.min(1.0, this.targetCam.tilt + dy * 0.0045));
         } else {
           const cosY = Math.cos(this.cam.yaw);
           const sinY = Math.sin(this.cam.yaw);
           const worldDx = -dx * this.cam.mpp;
-          const worldDy = (dy * this.cam.mpp) / Math.max(0.24, this.cam.tilt);
+          const worldDy = (dy * this.cam.mpp) / Math.max(0.22, this.cam.tilt);
           this.targetCam.cx += worldDx * cosY - worldDy * sinY;
           this.targetCam.cy += worldDx * sinY + worldDy * cosY;
         }
@@ -251,8 +352,9 @@ export class StarmapCanvas {
       "wheel",
       (e) => {
         e.preventDefault();
-        const factor = e.deltaY > 0 ? 1.22 : 1 / 1.22;
-        this.targetCam.mpp = Math.max(1200, Math.min(4.2e8, this.targetCam.mpp * factor));
+        const factor = e.deltaY > 0 ? 1.24 : 1 / 1.24;
+        // Deep continuous zoom from 420 Mm/px all the way down to 3 m/px local aviation scale!
+        this.targetCam.mpp = Math.max(3, Math.min(4.2e8, this.targetCam.mpp * factor));
       },
       { passive: false }
     );
@@ -260,10 +362,11 @@ export class StarmapCanvas {
 
   _hitTest(mx, my) {
     let best = null;
-    let bestDist = 20;
+    let bestDist = 24;
     for (const item of this.projected) {
       const d = Math.hypot(item.sx - mx, item.sy - my);
-      if (d < bestDist) {
+      const hitR = Math.max(18, Math.min(item.r || 12, 48));
+      if (d < hitR && d < bestDist + hitR * 0.5) {
         bestDist = d;
         best = item;
       }
@@ -271,6 +374,7 @@ export class StarmapCanvas {
     return best;
   }
 
+  /** Transform world (x,y,z) relative to camera into camera-space (rx, ry, rz) + screen (sx, sy). */
   project(x, y, z) {
     const dx = x - this.cam.cx;
     const dy = y - this.cam.cy;
@@ -281,12 +385,57 @@ export class StarmapCanvas {
     const rx = dx * cosY + dy * sinY;
     const ry = -dx * sinY + dy * cosY;
 
-    const centerX = this.width * 0.5;
-    const centerY = this.height * 0.48;
+    const sinT = Math.sqrt(Math.max(0.04, 1 - this.cam.tilt * this.cam.tilt));
+    const sx = this.width * 0.5 + rx / this.cam.mpp;
+    const sy = this.height * 0.48 - (ry * this.cam.tilt + dz * sinT) / this.cam.mpp;
+    // View-depth along camera forward axis (positive = closer to viewer)
+    const vz = -ry * sinT + dz * this.cam.tilt;
+    return { sx, sy, vz };
+  }
 
-    const sx = centerX + rx / this.cam.mpp;
-    const sy = centerY - (ry * this.cam.tilt + dz * Math.sqrt(Math.max(0.05, 1 - this.cam.tilt * this.cam.tilt))) / this.cam.mpp;
-    return { sx, sy, depth: ry };
+  /** Build a local tangent frame (up, east, north) on a planet sphere at an anchor outpost. */
+  _tangentFrame(anchor, body) {
+    if (!body || anchor.uuid === body.uuid) {
+      return {
+        center: [anchor.x, anchor.y, anchor.z],
+        radius: 0,
+        up: [0, 0, 1],
+        east: [1, 0, 0],
+        north: [0, 1, 0],
+      };
+    }
+    const vx = anchor.x - body.x;
+    const vy = anchor.y - body.y;
+    const vz = anchor.z - body.z;
+    const dist = Math.hypot(vx, vy, vz);
+    const radius = dist > 50_000 ? dist : this._bodyRadiusM(body);
+    const up = dist > 10 ? [vx / dist, vy / dist, vz / dist] : [0, 0, 1];
+    const ref = Math.abs(up[2]) > 0.92 ? [1, 0, 0] : [0, 0, 1];
+    const east = norm3(...cross3(ref, up));
+    const north = norm3(...cross3(up, east));
+    return { center: [body.x, body.y, body.z], radius, up, east, north };
+  }
+
+  /** Map local (dx_m east, dy_m north, alt_m radial) onto the 3D planet sphere surface & airspace. */
+  _localToWorld(frame, dx, dy, altM = 0) {
+    if (frame.radius <= 0) {
+      return {
+        surface: [frame.center[0] + dx, frame.center[1] + dy, frame.center[2]],
+        air: [frame.center[0] + dx, frame.center[1] + dy, frame.center[2] + altM],
+      };
+    }
+    const R = frame.radius;
+    const tx = frame.up[0] * R + frame.east[0] * dx + frame.north[0] * dy;
+    const ty = frame.up[1] * R + frame.east[1] * dx + frame.north[1] * dy;
+    const tz = frame.up[2] * R + frame.east[2] * dx + frame.north[2] * dy;
+    const [nx, ny, nz] = norm3(tx, ty, tz);
+    // Gentle visual altitude boost so climb/descent ribbons & drop-stems read crisply in 3D
+    const altBoost = Math.max(0.65, Math.min(18.0, this.cam.mpp / 45));
+    const rAir = R + Math.max(0, altM) * altBoost;
+    return {
+      surface: [frame.center[0] + nx * R, frame.center[1] + ny * R, frame.center[2] + nz * R],
+      air: [frame.center[0] + nx * rAir, frame.center[1] + ny * rAir, frame.center[2] + nz * rAir],
+    };
   }
 
   _getLiveShipWorldPos() {
@@ -296,12 +445,30 @@ export class StarmapCanvas {
       const b = this.byUuid.get(this.liveMeta.qt_dest_uuid);
       if (a && b) {
         const p = Math.max(0, Math.min(1, this.liveMeta.qt_progress ?? 0));
-        return { x: a.x + (b.x - a.x) * p, y: a.y + (b.y - a.y) * p, z: a.z + (b.z - a.z) * p, inQt: true, origin: a, dest: b };
+        return { x: a.x + (b.x - a.x) * p, y: a.y + (b.y - a.y) * p, z: a.z + (b.z - a.z) * p, inQt: true, onSurface: false, origin: a, dest: b };
+      }
+    }
+    // If flying around a planet/outpost, place the live ship at its real dead-reckoned 3D track tip!
+    if (this.liveMeta.dr_anchor_uuid) {
+      const anchor = this.byUuid.get(this.liveMeta.dr_anchor_uuid);
+      const body = this.liveMeta.dr_body_uuid ? this.byUuid.get(this.liveMeta.dr_body_uuid) : null;
+      if (anchor) {
+        const tf = this._tangentFrame(anchor, body);
+        const ragl = this.liveFrame?.vehicle?.radar_altitude ?? 0;
+        const pos = this._localToWorld(tf, this.liveMeta.dr_dx_m || 0, this.liveMeta.dr_dy_m || 0, ragl);
+        return {
+          x: pos.air[0],
+          y: pos.air[1],
+          z: pos.air[2],
+          inQt: false,
+          onSurface: true,
+          heading: this.liveFrame?.vehicle?.heading ?? 0,
+        };
       }
     }
     if (this.liveMeta.location_uuid) {
       const node = this.byUuid.get(this.liveMeta.location_uuid);
-      if (node) return { x: node.x, y: node.y, z: node.z, inQt: false, node };
+      if (node) return { x: node.x, y: node.y, z: node.z, inQt: false, onSurface: false, node };
     }
     return null;
   }
@@ -325,7 +492,7 @@ export class StarmapCanvas {
     const h = this.height;
     ctx.clearRect(0, 0, w, h);
 
-    // 1. Subtle holographic cosmic haze around the star origin
+    // 1. Subtle holographic cosmic haze
     const orig = this.project(0, 0, 0);
     const nebulaR = Math.max(w, h) * 0.55;
     const neb = ctx.createRadialGradient(orig.sx, orig.sy, 10, orig.sx, orig.sy, nebulaR);
@@ -351,7 +518,7 @@ export class StarmapCanvas {
       ctx.fill();
     }
 
-    // 3. Concentric holographic range rings & asteroid belts
+    // 3. Range rings & asteroid belts at system zoom
     if (this.layers.orbits && this.cam.mpp > 1.5e7) {
       this._drawRangeRings(ctx);
       this._drawAsteroidBelts(ctx);
@@ -362,19 +529,16 @@ export class StarmapCanvas {
       this._drawOrbits(ctx);
     }
 
-    // 5. Golden Quantum Jump Arcs (your trails)
+    // 5. Golden Quantum Jump Arcs
     if (this.layers.trails) {
       this._drawQuantumArcs(ctx, timeMs);
     }
 
-    // 6. Celestial bodies & POIs with semantic LOD + label collision avoidance
+    // 6. Celestial bodies (draw giant zoomed-in planets FIRST as background globes, then surface POIs on top!)
     this.projected = [];
     this._labelBoxes = [];
     const mpp = this.cam.mpp;
     const visible = [];
-
-    // Identify the system's star UUID so deep-space star-orbiting hubs (Levski, PSS, QV Breaker, Lagrange stations)
-    // are always shown cleanly at system scale
     const starNode = this.locations.find((l) => l.type === "Star");
     const starUuid = starNode ? starNode.uuid : null;
 
@@ -394,8 +558,6 @@ export class StarmapCanvas {
       } else if (t === "Manmade" || t === "Manmade_VisibleOnInteraction") {
         if (loc.hidden && !isVisited && !isSelected) continue;
         if (loc.name.startsWith("Comm Array ") && mpp > 5e5 && !isSelected) continue;
-        // Deep-space hubs (Levski, PSS Alpha/Delta/Lambda/Theta, QV Breaker, Glaciem Transit,
-        // Pyro Checkmate/Gaslight/Patch City/etc., Stanton Lagrange L1-L5) show at system zoom!
         if (
           (this.layers.pois && isDeepSpaceHub) ||
           loc.name.includes("Gateway") ||
@@ -412,40 +574,384 @@ export class StarmapCanvas {
       } else if (this.layers.pois && (t === "Outpost" || t === "PointOfInterest")) {
         if (loc.hidden && !isVisited && !isSelected) continue;
         const isPtuHighlight = loc.data_source === "uex-ptu";
-        if (mpp < 2.4e5 || (isPtuHighlight && mpp < 1.6e6) || (isVisited && mpp < 8e6) || isSelected) {
+        if (mpp < 3.5e5 || (isPtuHighlight && mpp < 3.5e6) || (isVisited && mpp < 8e6) || isSelected) {
           visible.push(loc);
         }
       }
     }
 
+    // Draw zoomed-in planet/moon 3D globes FIRST so outposts & aviation flight tracks sit cleanly ON TOP!
+    const globes = visible.filter((l) => l.type === "Planet" || l.type === "Moon");
+    const nonGlobes = visible.filter((l) => l.type !== "Planet" && l.type !== "Moon");
+
+    for (const loc of globes) {
+      const p = this.project(loc.x, loc.y, loc.z);
+      const r = this._computeBodyPxRadius(loc);
+      if (p.sx < -r - 120 || p.sx > w + r + 120 || p.sy < -r - 120 || p.sy > h + r + 120) continue;
+      this._drawBody(ctx, loc, p, r, timeMs);
+      // Only make the planet clickable if we aren't zoomed inside its surface (< 180px radius)
+      if (r < 220) this.projected.push({ loc, sx: p.sx, sy: p.sy, r });
+    }
+
+    // 7. 3D Aviation Telemetry Flight Lines (drawn right over the zoomed-in planet globe!)
+    if (this.layers.trails && this.cam.mpp < 8e5) {
+      this._drawAviationTracks(ctx);
+    }
+
+    // 8. Draw Stars, Jump Points, Stations, Landing Zones, and Surface Outposts on top
     const priorityOf = (loc) => {
       if (loc.uuid === this.selectedUuid || loc.uuid === this.hoveredUuid) return 0;
       if (loc.name === "Levski") return 2;
       return {
         Star: 1,
-        Planet: 2,
         Anomaly: 3,
-        Moon: 4,
-        LandingZone: 5,
+        LandingZone: 4,
         Manmade: 5,
         Manmade_VisibleOnInteraction: 6,
+        Outpost: 6,
       }[loc.type] ?? 7;
     };
-    visible.sort((a, b) => priorityOf(a) - priorityOf(b));
+    nonGlobes.sort((a, b) => priorityOf(a) - priorityOf(b));
 
-    for (const loc of visible) {
+    for (const loc of nonGlobes) {
       const p = this.project(loc.x, loc.y, loc.z);
       if (p.sx < -80 || p.sx > w + 80 || p.sy < -80 || p.sy > h + 80) continue;
-      this._drawBody(ctx, loc, p, timeMs);
-      this.projected.push({ loc, sx: p.sx, sy: p.sy });
+      const r = this._computeBodyPxRadius(loc);
+      this._drawBody(ctx, loc, p, r, timeMs);
+      this.projected.push({ loc, sx: p.sx, sy: p.sy, r });
     }
 
-    // 7. Live Craft Vector & Quantum Beam
+    // 9. Live Craft Chevron & Heading Vector
     this._drawLiveShip(ctx, timeMs);
 
-    if (!this._lastScalePush || timeMs - this._lastScalePush > 150) {
+    if (!this._lastScalePush || timeMs - this._lastScalePush > 140) {
       this._lastScalePush = timeMs;
       this.onScaleChange(`${formatDistance(this.cam.mpp * 100)} / 100PX`);
+    }
+  }
+
+  _computeBodyPxRadius(loc) {
+    const t = loc.type;
+    if (t === "Star") return 11;
+    if (t === "Planet") {
+      const truePx = this._bodyRadiusM(loc) / this.cam.mpp;
+      return Math.max(6.5, truePx);
+    }
+    if (t === "Moon") {
+      const truePx = this._bodyRadiusM(loc) / this.cam.mpp;
+      return Math.max(3.6, truePx);
+    }
+    if (t === "Anomaly") return 5.5;
+    if (t === "LandingZone" || t === "Manmade" || t === "Manmade_VisibleOnInteraction") {
+      return loc.name === "Levski" ? 4.8 : t === "Manmade" ? 3.5 : 2.8;
+    }
+    return loc.data_source === "uex-ptu" ? 3.4 : 2.6;
+  }
+
+  /** Draw 3D holographic planet globe with latitude/longitude wireframe graticule & Orbital Markers. */
+  _drawHolographicGlobe(ctx, loc, p, r) {
+    const color = loc.color || "#7DA3B8";
+    const R = this._bodyRadiusM(loc);
+
+    // Outer atmospheric rim halo
+    const rim = ctx.createRadialGradient(p.sx, p.sy, r * 0.88, p.sx, p.sy, r * 1.16);
+    rim.addColorStop(0, "rgba(82, 200, 255, 0.24)");
+    rim.addColorStop(0.55, "rgba(82, 200, 255, 0.08)");
+    rim.addColorStop(1, "rgba(82, 200, 255, 0)");
+    ctx.fillStyle = rim;
+    ctx.beginPath();
+    ctx.arc(p.sx, p.sy, r * 1.16, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Base lit planetary sphere — deep dark holographic ocean/slate so bright flight lines & HUD pop cleanly
+    const lit = ctx.createRadialGradient(p.sx - r * 0.34, p.sy - r * 0.34, r * 0.08, p.sx, p.sy, r);
+    lit.addColorStop(0, r > 450 ? "rgba(18, 34, 52, 0.94)" : "rgba(185, 215, 238, 0.22)");
+    lit.addColorStop(0.38, r > 450 ? "rgba(11, 24, 38, 0.95)" : `${color}34`);
+    lit.addColorStop(0.8, "rgba(7, 17, 29, 0.96)");
+    lit.addColorStop(1, "rgba(4, 10, 18, 0.98)");
+    ctx.beginPath();
+    ctx.arc(p.sx, p.sy, r, 0, Math.PI * 2);
+    ctx.fillStyle = lit;
+    ctx.fill();
+
+    // Clip to planet disc and project 3D latitude/longitude graticule lines!
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(p.sx, p.sy, r, 0, Math.PI * 2);
+    ctx.clip();
+
+    ctx.strokeStyle = "rgba(82, 200, 255, 0.16)";
+    ctx.lineWidth = 1;
+
+    // Parallels (latitude rings: -60, -30, 0 equator, +30, +60)
+    const latStep = r > 180 ? 15 : 30;
+    for (let latDeg = -75; latDeg <= 75; latDeg += latStep) {
+      const phi = (latDeg * Math.PI) / 180;
+      const cosP = Math.cos(phi);
+      const sinP = Math.sin(phi);
+      ctx.beginPath();
+      let penDown = false;
+      for (let lonDeg = 0; lonDeg <= 360; lonDeg += 8) {
+        const th = (lonDeg * Math.PI) / 180;
+        const wx = loc.x + R * cosP * Math.cos(th);
+        const wy = loc.y + R * cosP * Math.sin(th);
+        const wz = loc.z + R * sinP;
+        const pt = this.project(wx, wy, wz);
+        // Only draw front hemisphere (pt.vz >= p.vz)
+        if (pt.vz >= p.vz - R * 0.05) {
+          if (!penDown) {
+            ctx.moveTo(pt.sx, pt.sy);
+            penDown = true;
+          } else {
+            ctx.lineTo(pt.sx, pt.sy);
+          }
+        } else {
+          penDown = false;
+        }
+      }
+      ctx.strokeStyle = latDeg === 0 ? "rgba(82, 200, 255, 0.30)" : "rgba(82, 200, 255, 0.13)";
+      ctx.stroke();
+    }
+
+    // Meridians (longitude lines every 30 degrees)
+    const lonStep = r > 180 ? 15 : 30;
+    for (let lonDeg = 0; lonDeg < 180; lonDeg += lonStep) {
+      const th = (lonDeg * Math.PI) / 180;
+      ctx.beginPath();
+      let penDown = false;
+      for (let latDeg = -90; latDeg <= 270; latDeg += 8) {
+        const phi = (latDeg * Math.PI) / 180;
+        const cosP = Math.cos(phi);
+        const sinP = Math.sin(phi);
+        const wx = loc.x + R * cosP * Math.cos(th);
+        const wy = loc.y + R * cosP * Math.sin(th);
+        const wz = loc.z + R * sinP;
+        const pt = this.project(wx, wy, wz);
+        if (pt.vz >= p.vz - R * 0.05) {
+          if (!penDown) {
+            ctx.moveTo(pt.sx, pt.sy);
+            penDown = true;
+          } else {
+            ctx.lineTo(pt.sx, pt.sy);
+          }
+        } else {
+          penDown = false;
+        }
+      }
+      ctx.strokeStyle = "rgba(82, 200, 255, 0.12)";
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // Crisp outer holographic horizon ring
+    ctx.beginPath();
+    ctx.arc(p.sx, p.sy, r, 0, Math.PI * 2);
+    ctx.strokeStyle = "rgba(82, 200, 255, 0.42)";
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+
+    // Orbital Markers (OM-1..OM-6) at planetary orbit zoom
+    if (r >= 55 && r <= 340) {
+      const omR = R * 1.42;
+      const oms = [
+        ["OM-1", 0, 0, omR],
+        ["OM-2", 0, 0, -omR],
+        ["OM-3", 0, omR, 0],
+        ["OM-4", 0, -omR, 0],
+        ["OM-5", omR, 0, 0],
+        ["OM-6", -omR, 0, 0],
+      ];
+      ctx.font = '400 9px "IBM Plex Mono", monospace';
+      for (const [label, dx, dy, dz] of oms) {
+        const op = this.project(loc.x + dx, loc.y + dy, loc.z + dz);
+        ctx.strokeStyle = "rgba(82, 200, 255, 0.45)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(op.sx - 3, op.sy); ctx.lineTo(op.sx + 3, op.sy);
+        ctx.moveTo(op.sx, op.sy - 3); ctx.lineTo(op.sx, op.sy + 3);
+        ctx.stroke();
+        ctx.fillStyle = "rgba(130, 196, 238, 0.55)";
+        ctx.fillText(label, op.sx + 5, op.sy + 3);
+      }
+    }
+  }
+
+  /** Draw ForeFlight/Tacview-style 3D aviation flight path lines on/above planets. */
+  _drawAviationTracks(ctx) {
+    // Combine saved session tracks + live active track into one list
+    const allTracks = [];
+    for (const tr of this.tracks) {
+      if ((tr.system_name || "").toLowerCase() !== this.system) continue;
+      if (tr.points && tr.points.length >= 2) allTracks.push({ ...tr, isLive: false });
+    }
+    if (
+      this.liveMeta?.dr_anchor_uuid &&
+      this.liveMeta?.live_track &&
+      this.liveMeta.live_track.length >= 2 &&
+      (this.liveMeta.system || "").toLowerCase() === this.system
+    ) {
+      allTracks.push({
+        anchor_uuid: this.liveMeta.dr_anchor_uuid,
+        body_uuid: this.liveMeta.dr_body_uuid,
+        points: this.liveMeta.live_track,
+        isLive: true,
+      });
+    }
+
+    for (const tr of allTracks) {
+      const anchor = this.byUuid.get(tr.anchor_uuid);
+      if (!anchor) continue;
+      const body = tr.body_uuid ? this.byUuid.get(tr.body_uuid) : null;
+      const tf = this._tangentFrame(anchor, body);
+
+      const projectedPts = tr.points.map((pt) => {
+        const wPos = this._localToWorld(tf, pt.dx_m || 0, pt.dy_m || 0, pt.ragl ?? 0);
+        return {
+          ...pt,
+          surf: this.project(wPos.surface[0], wPos.surface[1], wPos.surface[2]),
+          air: this.project(wPos.air[0], wPos.air[1], wPos.air[2]),
+        };
+      });
+
+      // 0. Subtle local aviation range rings around anchor when zoomed to local flight scale
+      if (this.cam.mpp < 120) {
+        ctx.save();
+        ctx.strokeStyle = "rgba(82, 200, 255, 0.10)";
+        ctx.setLineDash([2, 6]);
+        ctx.lineWidth = 1;
+        ctx.font = '400 9px "IBM Plex Mono", monospace';
+        for (const km of [2, 5, 10]) {
+          const radM = km * 1000;
+          if (radM / this.cam.mpp < 28 || radM / this.cam.mpp > 900) continue;
+          ctx.beginPath();
+          for (let a = 0; a <= 48; a++) {
+            const ang = (a / 48) * Math.PI * 2;
+            const wp = this._localToWorld(tf, Math.cos(ang) * radM, Math.sin(ang) * radM, 0).surface;
+            const sp = this.project(wp[0], wp[1], wp[2]);
+            if (a === 0) ctx.moveTo(sp.sx, sp.sy);
+            else ctx.lineTo(sp.sx, sp.sy);
+          }
+          ctx.stroke();
+          const lwp = this._localToWorld(tf, radM, 0, 0).surface;
+          const lsp = this.project(lwp[0], lwp[1], lwp[2]);
+          ctx.fillStyle = "rgba(130, 196, 240, 0.38)";
+          ctx.fillText(`${km} KM`, lsp.sx + 5, lsp.sy + 3);
+        }
+        ctx.restore();
+      }
+
+      // 1. Ground-track shadow polyline directly on planet surface
+      ctx.save();
+      ctx.beginPath();
+      projectedPts.forEach((p, i) => {
+        if (i === 0) ctx.moveTo(p.surf.sx, p.surf.sy);
+        else ctx.lineTo(p.surf.sx, p.surf.sy);
+      });
+      ctx.strokeStyle = "rgba(130, 196, 240, 0.38)";
+      ctx.setLineDash([4, 4]);
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // 2. Vertical altitude drop-stems (Tacview curtain posts) every 3rd point
+      ctx.strokeStyle = "rgba(82, 200, 255, 0.30)";
+      ctx.lineWidth = 1;
+      for (let i = 0; i < projectedPts.length; i += 3) {
+        const p = projectedPts[i];
+        if (Math.hypot(p.air.sx - p.surf.sx, p.air.sy - p.surf.sy) > 3) {
+          ctx.beginPath();
+          ctx.moveTo(p.surf.sx, p.surf.sy);
+          ctx.lineTo(p.air.sx, p.air.sy);
+          ctx.stroke();
+        }
+      }
+
+      // 3. Altitude-colored 3D flight path segments (glow + crisp core line)
+      for (let i = 1; i < projectedPts.length; i++) {
+        const a = projectedPts[i - 1];
+        const b = projectedPts[i];
+        const col = altColor(b.ragl);
+
+        // Outer subtle glow
+        ctx.beginPath();
+        ctx.moveTo(a.air.sx, a.air.sy);
+        ctx.lineTo(b.air.sx, b.air.sy);
+        ctx.strokeStyle = col + "38";
+        ctx.lineWidth = tr.isLive ? 6 : 4;
+        ctx.stroke();
+
+        // Crisp aviation flight line
+        ctx.beginPath();
+        ctx.moveTo(a.air.sx, a.air.sy);
+        ctx.lineTo(b.air.sx, b.air.sy);
+        ctx.strokeStyle = col;
+        ctx.lineWidth = tr.isLive ? 2.4 : 1.8;
+        ctx.stroke();
+
+        // Directional chevron every 12 points
+        if (i % 12 === 0) {
+          const dx = b.air.sx - a.air.sx;
+          const dy = b.air.sy - a.air.sy;
+          if (Math.hypot(dx, dy) > 4) {
+            const ang = Math.atan2(dy, dx);
+            ctx.save();
+            ctx.translate(b.air.sx, b.air.sy);
+            ctx.rotate(ang);
+            ctx.strokeStyle = "#ECF4FA";
+            ctx.lineWidth = 1.4;
+            ctx.beginPath();
+            ctx.moveTo(-4, -3);
+            ctx.lineTo(1, 0);
+            ctx.lineTo(-4, 3);
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+      }
+
+      // 4. Takeoff / Track Start & End markers (plus live altitude tags along peak points)
+      const startP = projectedPts[0];
+      const endP = projectedPts[projectedPts.length - 1];
+      ctx.fillStyle = "#4DE0A5";
+      ctx.beginPath();
+      ctx.arc(startP.air.sx, startP.air.sy, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      if (this.cam.mpp < 4500) {
+        ctx.font = '600 10px "IBM Plex Mono", monospace';
+        ctx.fillStyle = "#4DE0A5";
+        ctx.fillText(`START · ${Math.round(startP.ragl || 0)}m`, startP.air.sx + 8, startP.air.sy - 4);
+      }
+
+      // Label highest altitude waypoint along the track when zoomed close
+      if (this.cam.mpp < 120) {
+        let peak = projectedPts[0];
+        for (const p of projectedPts) {
+          if ((p.ragl || 0) > (peak.ragl || 0)) peak = p;
+        }
+        if (peak !== startP && peak !== endP && (peak.ragl || 0) > 300) {
+          ctx.fillStyle = "#52C8FF";
+          ctx.beginPath();
+          ctx.arc(peak.air.sx, peak.air.sy, 3.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.font = '500 9.5px "IBM Plex Mono", monospace';
+          ctx.fillText(`ALT ${Math.round(peak.ragl)}m · ${Math.round(peak.spd || 0)} m/s`, peak.air.sx + 7, peak.air.sy - 4);
+        }
+      }
+
+      if (!tr.isLive) {
+        ctx.strokeStyle = "#F4B860";
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(endP.air.sx, endP.air.sy, 5.0, 0, Math.PI * 2);
+        ctx.stroke();
+        if (this.cam.mpp < 4500) {
+          ctx.font = '600 10px "IBM Plex Mono", monospace';
+          ctx.fillStyle = "#F4B860";
+          ctx.fillText("LDG", endP.air.sx + 9, endP.air.sy + 4);
+        }
+      }
+
+      ctx.restore();
     }
   }
 
@@ -481,7 +987,6 @@ export class StarmapCanvas {
     for (const belt of belts) {
       const pxRadius = belt.radius / this.cam.mpp;
       if (pxRadius < 35) continue;
-      // Draw a stippled celestial belt ring
       const dots = Math.min(220, Math.max(72, Math.round(pxRadius * 0.9)));
       ctx.fillStyle = belt.color;
       for (let i = 0; i < dots; i++) {
@@ -491,7 +996,6 @@ export class StarmapCanvas {
         const pt = this.project(Math.cos(ang) * r, Math.sin(ang) * r, (((i * 13) % 7) - 3) * 2e7);
         ctx.fillRect(pt.sx, pt.sy, 1.5, 1.5);
       }
-      // Subtle belt label on the lower-right quadrant
       const lpt = this.project(belt.radius * 0.72, -belt.radius * 0.72, 0);
       ctx.font = '400 9.5px "IBM Plex Mono", monospace';
       ctx.fillStyle = "rgba(141, 178, 210, 0.42)";
@@ -509,7 +1013,7 @@ export class StarmapCanvas {
       const py = parent ? parent.y : 0;
       const pz = parent ? parent.z : 0;
       const radius = Math.hypot(loc.x - px, loc.y - py);
-      if (radius < 1000 || radius / mpp < 8) continue;
+      if (radius < 1000 || radius / mpp < 8 || radius / mpp > 6000) continue;
 
       ctx.beginPath();
       for (let i = 0; i <= 80; i++) {
@@ -518,10 +1022,7 @@ export class StarmapCanvas {
         if (i === 0) ctx.moveTo(pt.sx, pt.sy);
         else ctx.lineTo(pt.sx, pt.sy);
       }
-      ctx.strokeStyle =
-        loc.type === "Planet"
-          ? "rgba(82, 200, 255, 0.16)"
-          : "rgba(165, 205, 235, 0.15)";
+      ctx.strokeStyle = loc.type === "Planet" ? "rgba(82, 200, 255, 0.16)" : "rgba(165, 205, 235, 0.15)";
       ctx.lineWidth = 1;
       ctx.stroke();
     }
@@ -540,12 +1041,11 @@ export class StarmapCanvas {
       const midX = (a.x + b.x) * 0.5;
       const midY = (a.y + b.y) * 0.5;
       const span = Math.hypot(b.x - a.x, b.y - a.y);
-      const liftZ = Math.max(span * 0.16, 1.2e6);
+      const liftZ = Math.max(span * 0.16, 2.5e5);
       const pc = this.project(midX, midY, (a.z + b.z) * 0.5 + liftZ);
 
       const weight = Math.min(3.4, 1.4 + Math.log2((arc.count || 1) + 1) * 0.65);
 
-      // Soft outer gold aura
       ctx.beginPath();
       ctx.moveTo(pa.sx, pa.sy);
       ctx.quadraticCurveTo(pc.sx, pc.sy, pb.sx, pb.sy);
@@ -553,7 +1053,6 @@ export class StarmapCanvas {
       ctx.lineWidth = weight + 4;
       ctx.stroke();
 
-      // Core luminous trail
       ctx.beginPath();
       ctx.moveTo(pa.sx, pa.sy);
       ctx.quadraticCurveTo(pc.sx, pc.sy, pb.sx, pb.sy);
@@ -561,7 +1060,6 @@ export class StarmapCanvas {
       ctx.lineWidth = weight;
       ctx.stroke();
 
-      // Traveling starlight pulse bead
       const t = pulsePhase;
       const inv = 1 - t;
       const qx = inv * inv * pa.sx + 2 * inv * t * pc.sx + t * t * pb.sx;
@@ -573,17 +1071,25 @@ export class StarmapCanvas {
     }
   }
 
-  _drawBody(ctx, loc, p, timeMs) {
+  _drawBody(ctx, loc, p, r, timeMs) {
     const t = loc.type;
     const visit = this.visitedMap.get(loc.uuid);
     const isSelected = loc.uuid === this.selectedUuid;
     const isHovered = loc.uuid === this.hoveredUuid;
-
-    let r = 3;
     const color = loc.color || "#8CA8C4";
 
+    if ((t === "Planet" || t === "Moon") && r >= 26) {
+      this._drawHolographicGlobe(ctx, loc, p, r);
+      // Draw planet name subtly near top edge of globe
+      if (r < 420) {
+        ctx.font = '500 12px "Exo 2", sans-serif';
+        ctx.fillStyle = "rgba(200, 224, 244, 0.78)";
+        ctx.fillText(loc.name.toUpperCase(), p.sx - ctx.measureText(loc.name.toUpperCase()).width * 0.5, p.sy - r - 12);
+      }
+      return;
+    }
+
     if (t === "Star") {
-      r = 11;
       const corona = ctx.createRadialGradient(p.sx, p.sy, 2, p.sx, p.sy, 48);
       corona.addColorStop(0, "#FFFFFF");
       corona.addColorStop(0.22, color);
@@ -594,8 +1100,6 @@ export class StarmapCanvas {
       ctx.arc(p.sx, p.sy, 48, 0, Math.PI * 2);
       ctx.fill();
     } else if (t === "Planet") {
-      r = Math.max(6.5, Math.min(22, 1.35e6 / this.cam.mpp + 5.5));
-      // Subtle atmospheric halo
       const halo = ctx.createRadialGradient(p.sx, p.sy, r * 0.8, p.sx, p.sy, r * 2.1);
       halo.addColorStop(0, "rgba(82, 200, 255, 0.16)");
       halo.addColorStop(1, "rgba(82, 200, 255, 0)");
@@ -603,14 +1107,6 @@ export class StarmapCanvas {
       ctx.beginPath();
       ctx.arc(p.sx, p.sy, r * 2.1, 0, Math.PI * 2);
       ctx.fill();
-    } else if (t === "Moon") {
-      r = Math.max(3.5, Math.min(11, 3.6e5 / this.cam.mpp + 3));
-    } else if (t === "Anomaly") {
-      r = 5.5;
-    } else if (t === "LandingZone" || t === "Manmade" || t === "Manmade_VisibleOnInteraction") {
-      r = loc.name === "Levski" ? 4.8 : t === "Manmade" ? 3.4 : 2.7;
-    } else {
-      r = 2.2;
     }
 
     // Visited golden resonance ring
@@ -644,7 +1140,6 @@ export class StarmapCanvas {
       ctx.arc(p.sx, p.sy, r, 0, Math.PI * 2);
       ctx.fill();
     } else if (t === "Planet" || t === "Moon") {
-      // 3D-lit sphere shading
       const lit = ctx.createRadialGradient(p.sx - r * 0.35, p.sy - r * 0.35, r * 0.15, p.sx, p.sy, r);
       lit.addColorStop(0, "#FFFFFF");
       lit.addColorStop(0.28, color);
@@ -654,13 +1149,16 @@ export class StarmapCanvas {
       ctx.fillStyle = lit;
       ctx.fill();
     } else if (t !== "Star") {
+      // Surface outpost diamond/pin marker
+      ctx.fillStyle = visit ? "#F4B860" : loc.data_source === "uex-ptu" ? "#52C8FF" : "rgba(165, 200, 228, 0.85)";
       ctx.beginPath();
       ctx.arc(p.sx, p.sy, r, 0, Math.PI * 2);
-      ctx.fillStyle = visit ? "#F4B860" : "rgba(141, 166, 189, 0.75)";
       ctx.fill();
+      ctx.strokeStyle = "rgba(4, 9, 17, 0.8)";
+      ctx.lineWidth = 1;
+      ctx.stroke();
     }
 
-    // Elegant circular holographic selection reticle
     if (isSelected || isHovered) {
       const rr = r + 8;
       ctx.beginPath();
@@ -689,8 +1187,8 @@ export class StarmapCanvas {
       isHovered ||
       (t === "Moon" && this.cam.mpp < 1.8e7) ||
       ((t === "LandingZone" || t === "Manmade" || t === "Manmade_VisibleOnInteraction") && this.cam.mpp < 6.5e7) ||
-      (loc.data_source === "uex-ptu" && this.cam.mpp < 1.6e6) ||
-      this.cam.mpp < 1.2e5;
+      (loc.data_source === "uex-ptu" && this.cam.mpp < 3.5e6) ||
+      this.cam.mpp < 2.2e5;
 
     if (showLabel) {
       const text = loc.name;
@@ -716,7 +1214,7 @@ export class StarmapCanvas {
             ? "#EDF4FA"
             : t === "Planet" || t === "Star"
               ? "#C8DDF0"
-              : "#7C97B0";
+              : "#8FAAC2";
         ctx.fillText(text, lx, ly);
       }
     }
@@ -745,22 +1243,31 @@ export class StarmapCanvas {
 
     ctx.beginPath();
     ctx.arc(p.sx, p.sy, pulse, 0, Math.PI * 2);
-    ctx.strokeStyle = pos.inQt ? "rgba(82, 200, 255, 0.8)" : "rgba(77, 224, 165, 0.8)";
-    ctx.lineWidth = 1.4;
+    ctx.strokeStyle = pos.inQt ? "rgba(82, 200, 255, 0.85)" : "rgba(77, 224, 165, 0.85)";
+    ctx.lineWidth = 1.5;
     ctx.stroke();
 
+    // Rotate aircraft chevron by live heading when flying on-planet!
+    ctx.save();
+    ctx.translate(p.sx, p.sy);
+    if (pos.onSurface && pos.heading != null) {
+      ctx.rotate(((pos.heading || 0) * Math.PI) / 180 - this.cam.yaw);
+    }
     ctx.fillStyle = pos.inQt ? "#52C8FF" : "#4DE0A5";
     ctx.beginPath();
-    ctx.moveTo(p.sx, p.sy - 6);
-    ctx.lineTo(p.sx + 5, p.sy + 4.5);
-    ctx.lineTo(p.sx, p.sy + 2);
-    ctx.lineTo(p.sx - 5, p.sy + 4.5);
+    ctx.moveTo(0, -7);
+    ctx.lineTo(5.5, 5);
+    ctx.lineTo(0, 2);
+    ctx.lineTo(-5.5, 5);
     ctx.closePath();
     ctx.fill();
+    ctx.restore();
 
     const shipLabel = this.liveFrame?.vehicle?.name || "Pilot";
+    const ragl = this.liveFrame?.vehicle?.radar_altitude;
+    const suffix = pos.onSurface && ragl != null ? ` · ${Math.round(ragl)}m` : "";
     ctx.font = '500 10.5px "Exo 2", sans-serif';
     ctx.fillStyle = pos.inQt ? "#52C8FF" : "#4DE0A5";
-    ctx.fillText(shipLabel, p.sx + 13, p.sy - 13);
+    ctx.fillText(`${shipLabel}${suffix}`, p.sx + 13, p.sy - 13);
   }
 }

@@ -66,6 +66,21 @@ export class CoPilotAudio {
     this._watchdog = null;
     this._speakDelayTimer = null;
     this._demoTimers = [];
+    this._recentKeys = new Map(); // dedup guard: key|text -> ts_ms
+    this._tabId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    this.onDisarmCallback = null;
+
+    // Multi-tab single-voice coordination: arming in one tab automatically disarms other open StarTrail tabs
+    if (typeof window !== "undefined" && "BroadcastChannel" in window) {
+      this._bc = new BroadcastChannel("startrail_audio_master");
+      this._bc.onmessage = (e) => {
+        if (e.data?.type === "claim_audio" && e.data.tabId !== this._tabId && this.armed) {
+          this.armed = false;
+          this.stopAll();
+          if (this.onDisarmCallback) this.onDisarmCallback();
+        }
+      };
+    }
 
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       this._loadVoices();
@@ -124,6 +139,7 @@ export class CoPilotAudio {
     this.armed = enable;
     if (enable) {
       this._ensureContext();
+      if (this._bc) this._bc.postMessage({ type: "claim_audio", tabId: this._tabId });
       this.playTone("info_pip");
     } else {
       this.stopAll();
@@ -189,10 +205,17 @@ export class CoPilotAudio {
     }
   }
 
-  /** Dispatch a prioritized GPWS / Co-Pilot alert cleanly without dropping altitude calls. */
+  /** Dispatch a prioritized GPWS / Co-Pilot alert cleanly without duplicate triggers. */
   dispatch(alert) {
     if (!this.armed || !this.config.enabled) return;
     this._ensureContext();
+
+    // Deduplicate identical event/message bursts within 2.5s so an event never speaks twice
+    const nowMs = Date.now();
+    const dedupKey = `${alert.key || alert.id || ""}|${alert.text || ""}`;
+    const lastMs = this._recentKeys.get(dedupKey) || 0;
+    if (nowMs - lastMs < 2500) return;
+    this._recentKeys.set(dedupKey, nowMs);
 
     const prio = alert.priority || 1;
     const isAlt = alert.category === "gpws_alt";

@@ -53,6 +53,8 @@ class CoPilotEngine:
         self._prev_shield_warn: set[int] = set()
         self._prev_cm_low: bool = False
         self._prev_env_warned: bool = False
+        # Edge-trigger latches: every warning fires ONCE when entered and only re-arms after clearing
+        self._active_latches: set[str] = set()
 
     def update_config(self, config: CoPilotConfig) -> None:
         self.config = config
@@ -70,6 +72,17 @@ class CoPilotEngine:
         self._prev_shield_warn.clear()
         self._prev_cm_low = False
         self._prev_env_warned = False
+        self._active_latches.clear()
+
+    def _edge_trigger(self, key: str, condition: bool, cooldown_s: float, now: float) -> bool:
+        """Return True strictly ONCE on the rising edge (False -> True) of a condition."""
+        if not condition:
+            self._active_latches.discard(key)
+            return False
+        if key in self._active_latches:
+            return False
+        self._active_latches.add(key)
+        return self._ready(key, cooldown_s, now)
 
     def _ready(self, key: str, cooldown_s: float, now: float) -> bool:
         last = self._cooldowns.get(key, 0.0)
@@ -148,57 +161,57 @@ class CoPilotEngine:
                     if ragl > th * 1.25:
                         self._armed_altitudes.add(th)
 
-                # Critical PULL UP (steep sink rate near terrain or stick shaker near terrain)
+                # Critical PULL UP (fires once per dive event, re-arms once climb/recovery clears)
                 pull_up = (
                     (ragl < 260.0 and vsi < -45.0)
                     or (ragl < 120.0 and vsi < -26.0)
                     or (float(ff.get("stick_shaker") or 0.0) > 0.5 and ragl < 250.0)
                 )
-                if pull_up and cfg.msg_enabled("pull_up"):
-                    if self._ready("pull_up", 3.2, now):
-                        alerts.append(
-                            self._make_alert(
-                                "pull_up",
-                                "terrain",
-                                "critical",
-                                "whoop_pullup",
-                                "Pull up! Pull up!",
-                                "PULL UP",
-                            )
+                if self._edge_trigger("pull_up", pull_up and cfg.msg_enabled("pull_up"), 4.0, now):
+                    alerts.append(
+                        self._make_alert(
+                            "pull_up",
+                            "terrain",
+                            "critical",
+                            "whoop_pullup",
+                            "Pull up.",
+                            "PULL UP",
                         )
-                elif ragl < 480.0 and vsi < -38.0 and cfg.msg_enabled("sink_rate"):
-                    if self._ready("sink_rate", 5.0, now):
-                        alerts.append(
-                            self._make_alert(
-                                "sink_rate",
-                                "terrain",
-                                "warning",
-                                "sink_rate",
-                                "Sink rate.",
-                                "SINK RATE",
-                            )
-                        )
+                    )
 
-                # TOO LOW, GEAR
-                if (
+                sink_rate = (not pull_up) and ragl < 480.0 and vsi < -38.0
+                if self._edge_trigger("sink_rate", sink_rate and cfg.msg_enabled("sink_rate"), 6.0, now):
+                    alerts.append(
+                        self._make_alert(
+                            "sink_rate",
+                            "terrain",
+                            "warning",
+                            "sink_rate",
+                            "Sink rate.",
+                            "SINK RATE",
+                        )
+                    )
+
+                # TOO LOW, GEAR (fires once per approach until gear deployed or climbed out)
+                gear_warn = (
                     cfg.msg_enabled("too_low_gear")
                     and ragl < cfg.gear_warn_agl_m
                     and ragl > 6.0
                     and vsi < -2.0
                     and speed < 140.0
                     and gear in ("RETRACTED", "RETRACTING")
-                ):
-                    if self._ready("too_low_gear", 6.0, now):
-                        alerts.append(
-                            self._make_alert(
-                                "too_low_gear",
-                                "terrain",
-                                "warning",
-                                "master_warning",
-                                "Too low, gear.",
-                                "TOO LOW GEAR",
-                            )
+                )
+                if self._edge_trigger("too_low_gear", gear_warn, 8.0, now):
+                    alerts.append(
+                        self._make_alert(
+                            "too_low_gear",
+                            "terrain",
+                            "warning",
+                            "master_warning",
+                            "Too low, gear.",
+                            "TOO LOW GEAR",
                         )
+                    )
 
                 # Descending Radar Altitude Callouts (each individually configurable!)
                 if self._prev_ragl is not None and vsi < -1.0:
@@ -230,37 +243,36 @@ class CoPilotEngine:
             self._prev_ragl = ragl
             self._prev_landed = is_landed
 
-            # ── 2. Combat, Missiles, Over-G, Subsystems ────────────────────
-            if cfg.msg_enabled("missile") and ann.get("misl") in ("MAJOR_FLASHING", "MINOR_FLASHING", "MAJOR_ON"):
-                if self._ready("missile", 3.5, now):
-                    alerts.append(
-                        self._make_alert("missile", "combat", "critical", "missile", "Missile! Missile!", "MISSILE")
-                    )
+            # ── 2. Combat, Missiles, Over-G, Subsystems (strict edge-triggered) ─
+            misl_active = ann.get("misl") in ("MAJOR_FLASHING", "MINOR_FLASHING", "MAJOR_ON")
+            if self._edge_trigger("missile", cfg.msg_enabled("missile") and misl_active, 4.0, now):
+                alerts.append(
+                    self._make_alert("missile", "combat", "critical", "missile", "Missile.", "MISSILE")
+                )
 
-            if cfg.msg_enabled("hull_hit") and ann.get("hit") in ("MAJOR_FLASHING", "MINOR_FLASHING"):
-                if self._ready("hull_hit", 4.5, now):
-                    alerts.append(
-                        self._make_alert("hull_hit", "combat", "warning", "master_caution", "Hull impact.", "HULL HIT")
-                    )
+            hit_active = ann.get("hit") in ("MAJOR_FLASHING", "MINOR_FLASHING")
+            if self._edge_trigger("hull_hit", cfg.msg_enabled("hull_hit") and hit_active, 5.0, now):
+                alerts.append(
+                    self._make_alert("hull_hit", "combat", "warning", "master_caution", "Hull impact.", "HULL HIT")
+                )
 
-            if cfg.msg_enabled("thermal") and ann.get("cool") in ("MAJOR_FLASHING", "MAJOR_ON", "MINOR_FLASHING"):
-                if self._ready("thermal", 12.0, now):
-                    alerts.append(
-                        self._make_alert("thermal", "combat", "caution", "master_caution", "Thermal warning.", "COOLER")
-                    )
+            cool_active = ann.get("cool") in ("MAJOR_FLASHING", "MAJOR_ON", "MINOR_FLASHING")
+            if self._edge_trigger("thermal", cfg.msg_enabled("thermal") and cool_active, 12.0, now):
+                alerts.append(
+                    self._make_alert("thermal", "combat", "caution", "master_caution", "Thermal warning.", "COOLER")
+                )
 
-            if cfg.msg_enabled("powerplant") and ann.get("pwr") in ("MAJOR_FLASHING", "MAJOR_ON"):
-                if self._ready("powerplant", 12.0, now):
-                    alerts.append(
-                        self._make_alert("powerplant", "combat", "warning", "master_warning", "Powerplant warning.", "POWER")
-                    )
+            pwr_active = ann.get("pwr") in ("MAJOR_FLASHING", "MAJOR_ON")
+            if self._edge_trigger("powerplant", cfg.msg_enabled("powerplant") and pwr_active, 12.0, now):
+                alerts.append(
+                    self._make_alert("powerplant", "combat", "warning", "master_warning", "Powerplant warning.", "POWER")
+                )
 
             g_now = abs(float(vehicle.get("g_force") or 0.0))
-            if cfg.msg_enabled("over_g") and g_now >= cfg.over_g_threshold:
-                if self._ready("over_g", 5.5, now):
-                    alerts.append(
-                        self._make_alert("over_g", "combat", "warning", "master_caution", "Over G.", f"OVER-G {g_now:.1f}")
-                    )
+            if self._edge_trigger("over_g", cfg.msg_enabled("over_g") and g_now >= cfg.over_g_threshold, 6.0, now):
+                alerts.append(
+                    self._make_alert("over_g", "combat", "warning", "master_caution", "Over G.", f"OVER-G {g_now:.1f}")
+                )
 
             if cfg.msg_enabled("countermeasures"):
                 cms = weapons.get("countermeasures") or []
@@ -391,20 +403,20 @@ class CoPilotEngine:
 
         self._prev_locomotion = loco
 
-        # ── 6. Pilot Vitals ────────────────────────────────────────────────
+        # ── 6. Pilot Vitals (strict edge-triggered) ────────────────────────
         if vitals:
             o2 = vitals.get("oxygen")
-            if cfg.msg_enabled("vitals_o2") and o2 is not None and o2 < 0.35 and self._ready("vitals_o2", 20.0, now):
+            if self._edge_trigger("vitals_o2", cfg.msg_enabled("vitals_o2") and o2 is not None and o2 < 0.35, 20.0, now):
                 alerts.append(
                     self._make_alert("vitals_o2", "atmosphere", "warning", "master_warning", f"Oxygen low, {int(o2 * 100)} percent.", f"O2 {int(o2 * 100)}%")
                 )
             thirst = vitals.get("thirst")
-            if cfg.msg_enabled("vitals_thirst") and thirst is not None and thirst < 0.20 and self._ready("vitals_thirst", 60.0, now):
+            if self._edge_trigger("vitals_thirst", cfg.msg_enabled("vitals_thirst") and thirst is not None and thirst < 0.20, 60.0, now):
                 alerts.append(
                     self._make_alert("vitals_thirst", "atmosphere", "caution", "info_pip", "Hydration low.", "THIRST LOW")
                 )
             intox = int(vitals.get("intoxication_level") or 0)
-            if cfg.msg_enabled("vitals_intox") and intox >= 2 and self._ready("vitals_intox", 30.0, now):
+            if self._edge_trigger("vitals_intox", cfg.msg_enabled("vitals_intox") and intox >= 2, 30.0, now):
                 alerts.append(
                     self._make_alert("vitals_intox", "atmosphere", "caution", "master_caution", "Blood toxicity elevated.", "INTOX")
                 )

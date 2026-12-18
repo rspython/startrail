@@ -73,6 +73,9 @@ CREATE TABLE IF NOT EXISTS flight_samples (
     session_id INTEGER NOT NULL,
     ts_ms INTEGER NOT NULL,
     location_name TEXT DEFAULT '',
+    anchor_uuid TEXT,
+    body_uuid TEXT,
+    system_name TEXT DEFAULT '',
     ship_name TEXT DEFAULT '',
     speed REAL DEFAULT 0.0,
     altitude REAL,
@@ -117,6 +120,17 @@ class FlightRecorder:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON;")
         self.conn.executescript(SCHEMA_SQL)
+        # Lightweight forward-compatible schema migration for existing user DBs
+        existing_cols = {
+            r["name"] for r in self.conn.execute("PRAGMA table_info(flight_samples)").fetchall()
+        }
+        for col, ddl in (
+            ("anchor_uuid", "TEXT"),
+            ("body_uuid", "TEXT"),
+            ("system_name", "TEXT DEFAULT ''"),
+        ):
+            if col not in existing_cols:
+                self.conn.execute(f"ALTER TABLE flight_samples ADD COLUMN {col} {ddl}")
         self.conn.commit()
 
         # Live runtime state
@@ -153,6 +167,9 @@ class FlightRecorder:
         self._last_crime_stat: int = 0
         self._dr_x: float = 0.0
         self._dr_y: float = 0.0
+        self._dr_anchor_uuid: str | None = None
+        self._dr_body_uuid: str | None = None
+        self._live_track: list[dict[str, Any]] = []
 
         # Accumulated session deltas flushed periodically
         self._pending_sublight_m: float = 0.0
@@ -399,18 +416,30 @@ class FlightRecorder:
             ):
                 self._last_sample_ms = now_ms
                 sh = vehicle.get("shields") or {}
+                anchor_uid = self._dr_anchor_uuid or (
+                    self._current_loc_node["uuid"] if self._current_loc_node else None
+                )
+                body_uid = self._dr_body_uuid or self._find_body_uuid(self._current_loc_node)
+                sys_nm = (
+                    self._current_loc_node.get("system", "")
+                    if self._current_loc_node
+                    else self._current_system
+                )
                 self.conn.execute(
                     """
                     INSERT INTO flight_samples (
-                        session_id, ts_ms, location_name, ship_name, speed,
-                        altitude, radar_altitude, vsi, heading, g_force,
+                        session_id, ts_ms, location_name, anchor_uuid, body_uuid, system_name,
+                        ship_name, speed, altitude, radar_altitude, vsi, heading, g_force,
                         shields, health, dx_m, dy_m
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         sid,
                         now_ms,
                         self._current_loc_name,
+                        anchor_uid,
+                        body_uid,
+                        sys_nm,
                         vehicle.get("name", ""),
                         speed if qt_state != "TRAVELING" else 0.0,
                         vehicle.get("altitude"),
@@ -424,6 +453,20 @@ class FlightRecorder:
                         round(self._dr_y, 1),
                     ),
                 )
+                if qt_state != "TRAVELING" and vehicle.get("radar_altitude") is not None and anchor_uid:
+                    self._live_track.append(
+                        {
+                            "ts_ms": now_ms,
+                            "dx_m": round(self._dr_x, 1),
+                            "dy_m": round(self._dr_y, 1),
+                            "alt": vehicle.get("altitude"),
+                            "ragl": vehicle.get("radar_altitude"),
+                            "spd": round(speed, 1),
+                            "hdg": round(float(vehicle.get("heading") or 0.0), 1),
+                        }
+                    )
+                    if len(self._live_track) > 360:
+                        self._live_track = self._live_track[-360:]
 
         # 4. Economy (aUEC), CrimeStat & Discrete Events
         uec = actor.get("uec_balance")
@@ -504,7 +547,21 @@ class FlightRecorder:
             "qt_origin_uuid": self._qt_origin_uuid,
             "qt_dest_uuid": self._qt_dest_uuid,
             "qt_progress": qt_progress,
+            "dr_anchor_uuid": self._dr_anchor_uuid,
+            "dr_body_uuid": self._dr_body_uuid,
+            "dr_dx_m": round(self._dr_x, 1),
+            "dr_dy_m": round(self._dr_y, 1),
+            "live_track": self._live_track[-120:],
         }
+
+    def _find_body_uuid(self, node: dict[str, Any] | None) -> str | None:
+        cur = node
+        while cur:
+            if cur.get("type") in ("Planet", "Moon"):
+                return cur["uuid"]
+            p = cur.get("parent_uuid")
+            cur = self.catalog.by_uuid.get(p) if p else None
+        return None
 
     def _commit_location_change(
         self,
@@ -548,9 +605,23 @@ class FlightRecorder:
             ),
         )
         prev_system = self._current_system
+        prev_uid = self._current_loc_node["uuid"] if self._current_loc_node else None
         self._current_visit_id = int(cur.lastrowid)
         self._current_loc_node = node
         self._current_loc_name = display_name
+        # Reset local dead-reckoning origin whenever arriving at a new planetary POI/outpost
+        if node and node["uuid"] != prev_uid:
+            body_uid = self._find_body_uuid(node)
+            if body_uid:
+                self._dr_anchor_uuid = node["uuid"]
+                self._dr_body_uuid = body_uid
+                self._dr_x = 0.0
+                self._dr_y = 0.0
+                self._live_track = []
+            else:
+                self._dr_anchor_uuid = None
+                self._dr_body_uuid = None
+                self._live_track = []
         if system_name:
             self._current_system = system_name
             if prev_system and prev_system != system_name:
@@ -589,9 +660,51 @@ class FlightRecorder:
             """
         ).fetchall()
 
+        # Reconstruct recent planetary aviation flight tracks anchored to bodies/outposts
+        sample_rows = self.conn.execute(
+            """
+            SELECT session_id, ts_ms, anchor_uuid, body_uuid, system_name, location_name,
+                   ship_name, dx_m, dy_m, altitude, radar_altitude, speed, heading
+            FROM flight_samples
+            WHERE anchor_uuid IS NOT NULL AND radar_altitude IS NOT NULL
+            ORDER BY id DESC
+            LIMIT 1200
+            """
+        ).fetchall()
+
+        tracks_by_key: dict[tuple[int, str], dict[str, Any]] = {}
+        for r in reversed(sample_rows):
+            key = (r["session_id"], r["anchor_uuid"])
+            tr = tracks_by_key.get(key)
+            if not tr:
+                tr = {
+                    "session_id": r["session_id"],
+                    "anchor_uuid": r["anchor_uuid"],
+                    "body_uuid": r["body_uuid"],
+                    "system_name": (r["system_name"] or "").lower(),
+                    "location_name": r["location_name"],
+                    "ship_name": r["ship_name"],
+                    "points": [],
+                }
+                tracks_by_key[key] = tr
+            tr["points"].append(
+                {
+                    "ts_ms": r["ts_ms"],
+                    "dx_m": r["dx_m"],
+                    "dy_m": r["dy_m"],
+                    "alt": r["altitude"],
+                    "ragl": r["radar_altitude"],
+                    "spd": r["speed"],
+                    "hdg": r["heading"],
+                }
+            )
+
+        tracks = [t for t in tracks_by_key.values() if len(t["points"]) >= 2]
+
         return {
             "visited": [dict(r) for r in visits],
             "arcs": [dict(r) for r in jumps],
+            "tracks": tracks[-20:],
         }
 
     def list_sessions(self, limit: int = 40) -> list[dict[str, Any]]:
