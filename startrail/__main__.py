@@ -13,7 +13,7 @@ import uvicorn
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="startrail",
-        description="StarTrail — Unofficial flight logbook, starmap, and GPWS voice co-pilot for Star Citizen.",
+        description="StarTrail - Unofficial flight logbook, starmap, and GPWS voice co-pilot for Star Citizen.",
     )
     parser.add_argument(
         "--host",
@@ -38,7 +38,7 @@ def main() -> None:
     print(f"  Local UI : {url}")
     if args.host == "0.0.0.0":
         print(f"  LAN Mode : Listening on all local interfaces (port {args.port})")
-    print("  Unofficial, independent project — not endorsed or supported by RSI / CIG.\n")
+    print("  Unofficial, independent project - not endorsed or supported by RSI / CIG.\n")
 
     if not args.no_open:
         def _open() -> None:

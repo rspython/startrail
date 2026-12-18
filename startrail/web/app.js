@@ -14,6 +14,7 @@ let scenarios = [];
 let messageCatalog = [];
 let currentSystem = "stanton";
 let currentChannel = "live";
+let lastPlayerSystem = null;
 let systemLocations = [];
 let activeView = "starmap";
 let selectedSessionId = null;
@@ -644,6 +645,31 @@ function applyTelemetryFrame(frame, mapMeta) {
   armEl.className = `dh-pill ${loc.armistice_zone ? "text-mint" : "text-gold"}`;
 
   if (starmap) {
+    // Auto-switch Starmap on initial spawn into the verse, Jump Gate system transition, or Follow mode
+    const liveSys = (mapMeta?.system || "").toLowerCase();
+    if (liveSys && liveSys !== lastPlayerSystem) {
+      const prevSys = lastPlayerSystem;
+      lastPlayerSystem = liveSys;
+      if (liveSys !== currentSystem) {
+        loadStarmap(liveSys).then(() => {
+          starmap.setLiveTelemetry(frame, mapMeta);
+          if (starmap.followShip) starmap.setFollowShip(true);
+        });
+        if (prevSys) {
+          showAlertToast({
+            severity: "info",
+            badge: "SYSTEM TRANSIT",
+            text: `Entered ${liveSys.toUpperCase()} system`,
+          });
+        }
+      }
+    } else if (starmap.followShip && liveSys && liveSys !== currentSystem) {
+      loadStarmap(liveSys).then(() => {
+        starmap.setLiveTelemetry(frame, mapMeta);
+        starmap.setFollowShip(true);
+      });
+    }
+
     starmap.setLiveTelemetry(frame, mapMeta);
     const now = performance.now();
     if (activeView === "starmap" && now - lastOverlaySync > 4000) {
@@ -848,9 +874,12 @@ async function init() {
       starmap.setLayer(btn.dataset.layer, on);
     };
   });
-  $("btn-map-follow").onclick = (e) => {
+  $("btn-map-follow").onclick = async (e) => {
     const on = !e.currentTarget.classList.contains("active");
     e.currentTarget.classList.toggle("active", on);
+    if (on && lastPlayerSystem && lastPlayerSystem !== currentSystem) {
+      await loadStarmap(lastPlayerSystem);
+    }
     starmap.setFollowShip(on);
   };
   $("btn-map-reset").onclick = () => starmap.resetCamera();

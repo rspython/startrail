@@ -131,6 +131,7 @@ class FlightRecorder:
         self._current_visit_id: int | None = None
         self._current_loc_node: dict[str, Any] | None = None
         self._current_loc_name: str = ""
+        self._current_system: str = ""
         self._pending_loc_key: str | None = None
         self._pending_loc_count: int = 0
 
@@ -546,9 +547,20 @@ class FlightRecorder:
                 1 if loc_info.get("armistice_zone") else 0,
             ),
         )
+        prev_system = self._current_system
         self._current_visit_id = int(cur.lastrowid)
         self._current_loc_node = node
         self._current_loc_name = display_name
+        if system_name:
+            self._current_system = system_name
+            if prev_system and prev_system != system_name:
+                self.record_event(
+                    "system_transit",
+                    f"Entered {system_name.upper()} System",
+                    f"Transit from {prev_system.upper()} → {system_name.upper()} ({display_name})",
+                    severity="info",
+                    ts_ms=now_ms,
+                )
         self.conn.commit()
 
     # ── Read Queries for REST API ──────────────────────────────────────────

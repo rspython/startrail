@@ -1,10 +1,11 @@
 @echo off
 setlocal
+chcp 65001 >nul
 cd /d "%~dp0"
 
 echo.
 echo  =========================================================
-echo   StarTrail — Flight Recorder, Starmap ^& GPWS Co-Pilot
+echo   StarTrail - Flight Recorder, Starmap ^& GPWS Co-Pilot
 echo   Unofficial ^& independent project (not endorsed by RSI)
 echo  =========================================================
 echo.
