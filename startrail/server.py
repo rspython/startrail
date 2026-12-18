@@ -166,8 +166,8 @@ class RuntimeState:
                 await self.broadcast_alerts(alerts)
 
             frame_counter += 1
-            # Broadcast frames at 10 Hz to WebSocket UI (every 2nd 20 Hz frame) for smooth efficiency
-            if frame_counter % 2 == 0 or alerts:
+            # Broadcast frames at 10 Hz to WebSocket UI (skip serialization if no browser tab is open)
+            if self.clients and (frame_counter % 2 == 0 or alerts):
                 await self.broadcast(
                     {
                         "type": "telemetry",

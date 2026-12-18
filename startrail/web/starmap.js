@@ -132,13 +132,39 @@ export class StarmapCanvas {
     }));
 
     this._drag = null;
+    this._active = true;
+    this._lastRenderMs = 0;
+    this._needsImmediateRender = true;
+    this._onVisibility = () => {
+      if (!document.hidden && this._active) {
+        this._needsImmediateRender = true;
+        this._ensureLoop();
+      }
+    };
+    document.addEventListener("visibilitychange", this._onVisibility);
     this._bindEvents();
     this._resize();
-    this._raf = requestAnimationFrame((t) => this._loop(t));
+    this._ensureLoop();
+  }
+
+  setActive(active) {
+    this._active = Boolean(active);
+    if (this._active && !document.hidden) {
+      this._needsImmediateRender = true;
+      this._ensureLoop();
+    }
+  }
+
+  _ensureLoop() {
+    if (!this._raf) {
+      this._raf = requestAnimationFrame((t) => this._loop(t));
+    }
   }
 
   destroy() {
-    cancelAnimationFrame(this._raf);
+    if (this._raf) cancelAnimationFrame(this._raf);
+    this._raf = null;
+    document.removeEventListener("visibilitychange", this._onVisibility);
   }
 
   _bodyRadiusM(loc) {
@@ -203,17 +229,45 @@ export class StarmapCanvas {
   setFollowShip(enabled) {
     this.followShip = enabled;
     if (enabled) {
-      const pos = this._getLiveShipWorldPos();
-      if (pos) {
-        this.targetCam.cx = pos.x;
-        this.targetCam.cy = pos.y;
-        this.targetCam.cz = pos.z;
-        // If actively flying on a planet surface, smoothly zoom into local aviation track scale!
-        if (pos.onSurface && this.targetCam.mpp > 1200) {
-          this.targetCam.mpp = 220;
-        }
+      this.focusLiveShip({ keepZoomIfClose: true });
+    }
+  }
+
+  /** Smoothly fly & zoom the Starmap camera to the player's current position (respawn, nav fix, follow). */
+  focusLiveShip({ keepZoomIfClose = false } = {}) {
+    const pos = this._getLiveShipWorldPos();
+    if (!pos) {
+      // Deep space with no nav fix — show system overview rather than focusing inside the star
+      this.resetCamera();
+      this._needsImmediateRender = true;
+      return false;
+    }
+    this.targetCam.cx = pos.x;
+    this.targetCam.cy = pos.y;
+    this.targetCam.cz = pos.z;
+
+    if (pos.onSurface) {
+      if (!keepZoomIfClose || this.targetCam.mpp > 1800) {
+        this.targetCam.mpp = 260;
+      }
+    } else if (pos.inQt) {
+      const dist = pos.remainingM || (pos.origin && pos.dest ? Math.hypot(pos.dest.x - pos.origin.x, pos.dest.y - pos.origin.y, pos.dest.z - pos.origin.z) : 1.5e10);
+      this.targetCam.mpp = Math.max(2e6, Math.min(SYSTEM_DEFAULT_SCALE[this.system] || 1.2e8, dist / 260));
+    } else if (pos.approxRegion) {
+      this.targetCam.mpp = 1.4e7;
+    } else if (pos.node) {
+      const t = pos.node.type;
+      const desired =
+        t === "Planet" ? 5.5e6 :
+        t === "Moon" ? 2.4e6 :
+        (t === "Outpost" || t === "PointOfInterest") ? 1.6e5 :
+        2.2e6; // Stations, LandingZones, Jump Points
+      if (!keepZoomIfClose || this.targetCam.mpp > desired * 3 || this.targetCam.mpp < desired * 0.05) {
+        this.targetCam.mpp = desired;
       }
     }
+    this._needsImmediateRender = true;
+    return true;
   }
 
   resetCamera() {
@@ -440,19 +494,65 @@ export class StarmapCanvas {
 
   _getLiveShipWorldPos() {
     if (!this.liveMeta) return null;
-    if (this.liveMeta.qt_active && this.liveMeta.qt_origin_uuid && this.liveMeta.qt_dest_uuid) {
-      const a = this.byUuid.get(this.liveMeta.qt_origin_uuid);
+    const fix = this.liveMeta.position_fix || "exact";
+
+    // True deep space (bed-logged / system-only hierarchy with no anchor) — NEVER draw in the sun!
+    if (fix === "deep_space") return null;
+
+    if (this.liveMeta.qt_active && this.liveMeta.qt_dest_uuid) {
       const b = this.byUuid.get(this.liveMeta.qt_dest_uuid);
-      if (a && b) {
-        const p = Math.max(0, Math.min(1, this.liveMeta.qt_progress ?? 0));
-        return { x: a.x + (b.x - a.x) * p, y: a.y + (b.y - a.y) * p, z: a.z + (b.z - a.z) * p, inQt: true, onSurface: false, origin: a, dest: b };
+      if (b) {
+        if (this.liveMeta.qt_origin_uuid) {
+          const a = this.byUuid.get(this.liveMeta.qt_origin_uuid);
+          if (a && a.type !== "Star") {
+            const p = Math.max(0, Math.min(1, this.liveMeta.qt_progress ?? 0));
+            return {
+              x: a.x + (b.x - a.x) * p,
+              y: a.y + (b.y - a.y) * p,
+              z: a.z + (b.z - a.z) * p,
+              inQt: true,
+              inboundUnknownOrigin: false,
+              onSurface: false,
+              origin: a,
+              dest: b,
+              remainingM: this.liveMeta.qt_remaining_m,
+            };
+          }
+        }
+        // Started mid-QT without a known origin: place ship at exact remaining_distance_m closing on dest
+        const rem = Math.max(100_000, Math.min(4.5e10, this.liveMeta.qt_remaining_m || 2e9));
+        // Project inbound vector opposite ship heading (or outward from dest if heading unavailable)
+        const hdgRad = (((this.liveFrame?.vehicle?.heading ?? 45) + 180) * Math.PI) / 180;
+        let dx = Math.sin(hdgRad);
+        let dy = Math.cos(hdgRad);
+        let px = b.x + dx * rem;
+        let py = b.y + dy * rem;
+        // Ensure projected point never accidentally lands inside the star corona
+        if (Math.hypot(px, py) < 2.2e9) {
+          dx = -dx;
+          dy = -dy;
+          px = b.x + dx * rem;
+          py = b.y + dy * rem;
+        }
+        return {
+          x: px,
+          y: py,
+          z: b.z,
+          inQt: true,
+          inboundUnknownOrigin: true,
+          onSurface: false,
+          origin: null,
+          dest: b,
+          remainingM: rem,
+        };
       }
     }
+
     // If flying around a planet/outpost, place the live ship at its real dead-reckoned 3D track tip!
     if (this.liveMeta.dr_anchor_uuid) {
       const anchor = this.byUuid.get(this.liveMeta.dr_anchor_uuid);
       const body = this.liveMeta.dr_body_uuid ? this.byUuid.get(this.liveMeta.dr_body_uuid) : null;
-      if (anchor) {
+      if (anchor && anchor.type !== "Star") {
         const tf = this._tangentFrame(anchor, body);
         const ragl = this.liveFrame?.vehicle?.radar_altitude ?? 0;
         const pos = this._localToWorld(tf, this.liveMeta.dr_dx_m || 0, this.liveMeta.dr_dy_m || 0, ragl);
@@ -463,26 +563,66 @@ export class StarmapCanvas {
           inQt: false,
           onSurface: true,
           heading: this.liveFrame?.vehicle?.heading ?? 0,
+          node: anchor,
         };
       }
     }
+
     if (this.liveMeta.location_uuid) {
       const node = this.byUuid.get(this.liveMeta.location_uuid);
-      if (node) return { x: node.x, y: node.y, z: node.z, inQt: false, onSurface: false, node };
+      if (node && node.type !== "Star") {
+        return {
+          x: node.x,
+          y: node.y,
+          z: node.z,
+          inQt: false,
+          onSurface: false,
+          approxRegion: fix === "jurisdiction_region",
+          departed: fix === "departed",
+          node,
+        };
+      }
     }
     return null;
   }
 
   _loop(timeMs) {
-    const k = 0.14;
-    this.cam.cx += (this.targetCam.cx - this.cam.cx) * k;
-    this.cam.cy += (this.targetCam.cy - this.cam.cy) * k;
-    this.cam.cz += (this.targetCam.cz - this.cam.cz) * k;
-    this.cam.mpp += (this.targetCam.mpp - this.cam.mpp) * k;
-    this.cam.yaw += (this.targetCam.yaw - this.cam.yaw) * k;
-    this.cam.tilt += (this.targetCam.tilt - this.cam.tilt) * k;
+    this._raf = null;
+    // Pause all 2D/3D canvas rendering when hidden behind fullscreen game or on another tab
+    if (document.hidden || !this._active) {
+      return;
+    }
 
-    this._render(timeMs);
+    const k = 0.14;
+    const dcx = this.targetCam.cx - this.cam.cx;
+    const dcy = this.targetCam.cy - this.cam.cy;
+    const dcz = this.targetCam.cz - this.cam.cz;
+    const dmpp = this.targetCam.mpp - this.cam.mpp;
+    const dyaw = this.targetCam.yaw - this.cam.yaw;
+    const dtilt = this.targetCam.tilt - this.cam.tilt;
+
+    this.cam.cx += dcx * k;
+    this.cam.cy += dcy * k;
+    this.cam.cz += dcz * k;
+    this.cam.mpp += dmpp * k;
+    this.cam.yaw += dyaw * k;
+    this.cam.tilt += dtilt * k;
+
+    const camMoving =
+      this._drag !== null ||
+      Math.abs(dmpp) > Math.max(1.0, this.cam.mpp * 0.0005) ||
+      Math.abs(dyaw) > 0.0005 ||
+      Math.abs(dtilt) > 0.0005 ||
+      Math.hypot(dcx, dcy, dcz) > Math.max(5.0, this.cam.mpp * 0.15);
+
+    // Full 60fps while dragging/zooming; throttle to ~12fps when settled on a second monitor
+    const minIntervalMs = camMoving ? 0 : 80;
+    if (this._needsImmediateRender || timeMs - this._lastRenderMs >= minIntervalMs) {
+      this._needsImmediateRender = false;
+      this._lastRenderMs = timeMs;
+      this._render(timeMs);
+    }
+
     this._raf = requestAnimationFrame((t) => this._loop(t));
   }
 
@@ -1221,21 +1361,88 @@ export class StarmapCanvas {
   }
 
   _drawLiveShip(ctx, timeMs) {
-    const pos = this._getLiveShipWorldPos();
-    if (!pos) return;
     if (this.liveMeta && this.liveMeta.system && this.liveMeta.system !== this.system) return;
 
-    if (pos.inQt && pos.origin && pos.dest) {
-      const pa = this.project(pos.origin.x, pos.origin.y, pos.origin.z);
-      const pb = this.project(pos.dest.x, pos.dest.y, pos.dest.z);
-      ctx.strokeStyle = "rgba(82, 200, 255, 0.85)";
-      ctx.lineWidth = 2;
-      ctx.setLineDash([7, 5]);
+    // Deep space / bed-log with no known anchor: display honest nav-fix status banner instead of drawing in the sun
+    if (this.liveMeta && this.liveMeta.position_fix === "deep_space") {
+      const msg = `${(this.liveMeta.system || this.system).toUpperCase()} DEEP SPACE · NO NAV FIX (SPOOL QT OR APPROACH BODY)`;
+      ctx.save();
+      ctx.font = '500 10.5px "IBM Plex Mono", monospace';
+      const tw = ctx.measureText(msg).width;
+      const bx = this.width * 0.5 - tw * 0.5 - 14;
+      const by = 68;
+      ctx.fillStyle = "rgba(8, 17, 29, 0.78)";
+      ctx.strokeStyle = "rgba(244, 184, 96, 0.42)";
+      ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(pa.sx, pa.sy);
-      ctx.lineTo(pb.sx, pb.sy);
+      ctx.roundRect(bx, by, tw + 28, 26, 13);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = "#F4B860";
+      ctx.fillText(msg, bx + 14, by + 16.5);
+      ctx.restore();
+      return;
+    }
+
+    const pos = this._getLiveShipWorldPos();
+    if (!pos) return;
+
+    // Approximate jurisdiction sector (e.g. deep space inside Hurston Dynamics space): draw sector ring
+    if (pos.approxRegion) {
+      const p = this.project(pos.x, pos.y, pos.z);
+      const pulseR = 26 + Math.sin(timeMs * 0.004) * 5;
+      ctx.save();
+      ctx.setLineDash([5, 5]);
+      ctx.strokeStyle = "rgba(244, 184, 96, 0.72)";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(p.sx, p.sy, pulseR, 0, Math.PI * 2);
       ctx.stroke();
       ctx.setLineDash([]);
+      ctx.font = '500 10.5px "IBM Plex Mono", monospace';
+      ctx.fillStyle = "#F4B860";
+      ctx.fillText(
+        `${(this.liveMeta?.location_name || "SECTOR").toUpperCase()} · APPROX`,
+        p.sx + pulseR + 8,
+        p.sy + 4
+      );
+      ctx.restore();
+      return;
+    }
+
+    if (pos.inQt && pos.dest) {
+      const pShip = this.project(pos.x, pos.y, pos.z);
+      const pb = this.project(pos.dest.x, pos.dest.y, pos.dest.z);
+      ctx.save();
+      if (pos.inboundUnknownOrigin) {
+        // Draw faint distance-to-dest range ring + dashed inbound closing vector
+        const pxDist = Math.hypot(pShip.sx - pb.sx, pShip.sy - pb.sy);
+        if (pxDist > 14 && pxDist < Math.max(this.width, this.height) * 1.4) {
+          ctx.strokeStyle = "rgba(82, 200, 255, 0.16)";
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 6]);
+          ctx.beginPath();
+          ctx.arc(pb.sx, pb.sy, pxDist, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.strokeStyle = "rgba(82, 200, 255, 0.78)";
+        ctx.lineWidth = 1.8;
+        ctx.setLineDash([5, 5]);
+        ctx.beginPath();
+        ctx.moveTo(pShip.sx, pShip.sy);
+        ctx.lineTo(pb.sx, pb.sy);
+        ctx.stroke();
+      } else if (pos.origin) {
+        const pa = this.project(pos.origin.x, pos.origin.y, pos.origin.z);
+        ctx.strokeStyle = "rgba(82, 200, 255, 0.85)";
+        ctx.lineWidth = 2;
+        ctx.setLineDash([7, 5]);
+        ctx.beginPath();
+        ctx.moveTo(pa.sx, pa.sy);
+        ctx.lineTo(pb.sx, pb.sy);
+        ctx.stroke();
+      }
+      ctx.restore();
     }
 
     const p = this.project(pos.x, pos.y, pos.z);
@@ -1265,7 +1472,13 @@ export class StarmapCanvas {
 
     const shipLabel = this.liveFrame?.vehicle?.name || "Pilot";
     const ragl = this.liveFrame?.vehicle?.radar_altitude;
-    const suffix = pos.onSurface && ragl != null ? ` · ${Math.round(ragl)}m` : "";
+    const suffix = pos.inboundUnknownOrigin
+      ? ` · INBOUND ${formatDistance(pos.remainingM)}`
+      : pos.onSurface && ragl != null
+        ? ` · ${Math.round(ragl)}m`
+        : pos.departed
+          ? " · DEPARTING"
+          : "";
     ctx.font = '500 10.5px "Exo 2", sans-serif';
     ctx.fillStyle = pos.inQt ? "#52C8FF" : "#4DE0A5";
     ctx.fillText(`${shipLabel}${suffix}`, p.sx + 13, p.sy - 13);

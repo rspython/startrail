@@ -109,8 +109,19 @@ CREATE INDEX IF NOT EXISTS idx_events_session ON timeline_events(session_id);
 """
 
 
+_JURISDICTION_BODY_HINTS: dict[str, tuple[str, str]] = {
+    "hurston": ("Hurston", "stanton"),
+    "crusader": ("Crusader", "stanton"),
+    "arccorp": ("ArcCorp", "stanton"),
+    "microtech": ("microTech", "stanton"),
+    "people's alliance": ("Levski", "nyx"),
+}
+
+
 class FlightRecorder:
     """Ingests 20 Hz telemetry frames and persists structured flight logs to SQLite."""
+
+    FLUSH_INTERVAL_MS = 20_000  # Batch disk writes every 20s to avoid HDD seek/fsync chatter
 
     def __init__(self, catalog: StarmapCatalog, db_path: Path = DB_PATH) -> None:
         self.catalog = catalog
@@ -119,6 +130,12 @@ class FlightRecorder:
         self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA foreign_keys = ON;")
+        # WAL + NORMAL sync eliminates per-commit HDD fsyncs and rollback journal churn
+        self.conn.execute("PRAGMA journal_mode = WAL;")
+        self.conn.execute("PRAGMA synchronous = NORMAL;")
+        self.conn.execute("PRAGMA temp_store = MEMORY;")
+        self.conn.execute("PRAGMA cache_size = -4000;")
+        self.conn.execute("PRAGMA wal_autocheckpoint = 2000;")
         self.conn.executescript(SCHEMA_SQL)
         # Lightweight forward-compatible schema migration for existing user DBs
         existing_cols = {
@@ -140,14 +157,21 @@ class FlightRecorder:
         self._last_sample_ms: int = 0
         self._last_flush_ms: int = 0
 
-        # Location debouncing
+        # Location debouncing & smart navigation fix state
         self._current_loc_key: str | None = None
         self._current_visit_id: int | None = None
         self._current_loc_node: dict[str, Any] | None = None
+        self._last_anchor_node: dict[str, Any] | None = None  # Last non-Star anchor in current system
+        self._jurisdiction_node: dict[str, Any] | None = None  # Sector fallback when in deep space
         self._current_loc_name: str = ""
         self._current_system: str = ""
         self._pending_loc_key: str | None = None
         self._pending_loc_count: int = 0
+        self._respawn_pending: bool = False
+        self._qt_recently_ended_ms: int = 0
+        self._recenter_seq: int = 0
+        self._recenter_reason: str = ""
+        self._overlay_version: int = 0
 
         # Quantum jump tracking
         self._qt_active: bool = False
@@ -171,13 +195,83 @@ class FlightRecorder:
         self._dr_body_uuid: str | None = None
         self._live_track: list[dict[str, Any]] = []
 
-        # Accumulated session deltas flushed periodically
+        # Accumulated session deltas & write buffers flushed in batches (low disk I/O)
         self._pending_sublight_m: float = 0.0
         self._pending_peak_g: float = 0.0
         self._pending_max_speed: float = 0.0
+        self._pending_ship_name: str = ""
+        self._flushed_uec: int | None = None
+        self._last_sample_stationary: bool = False
+        self._sample_buffer: list[tuple[Any, ...]] = []
+        self._event_buffer: list[tuple[Any, ...]] = []
+        self._dirty: bool = False
+
+    def flush(self, force_session: bool = False) -> None:
+        """Flush buffered samples, events, and session counters in a single SQLite commit."""
+        has_work = (
+            self._dirty
+            or bool(self._sample_buffer)
+            or bool(self._event_buffer)
+            or self._pending_sublight_m >= 1.0
+            or (self._last_uec is not None and self._last_uec != self._flushed_uec)
+        )
+        if not has_work and not (force_session and self.active_session_id is not None):
+            return
+
+        if self._sample_buffer:
+            self.conn.executemany(
+                """
+                INSERT INTO flight_samples (
+                    session_id, ts_ms, location_name, anchor_uuid, body_uuid, system_name,
+                    ship_name, speed, altitude, radar_altitude, vsi, heading, g_force,
+                    shields, health, dx_m, dy_m
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                self._sample_buffer,
+            )
+            self._sample_buffer.clear()
+
+        if self._event_buffer:
+            self.conn.executemany(
+                """
+                INSERT INTO timeline_events (
+                    session_id, ts_ms, kind, severity, title, detail, location_name
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                self._event_buffer,
+            )
+            self._event_buffer.clear()
+
+        if self.active_session_id is not None and (has_work or force_session):
+            self.conn.execute(
+                """
+                UPDATE sessions
+                SET ended_at_ms = MAX(ended_at_ms, ?),
+                    end_uec = COALESCE(?, end_uec),
+                    primary_ship = CASE WHEN primary_ship = '' THEN ? ELSE primary_ship END,
+                    sublight_distance_m = sublight_distance_m + ?,
+                    peak_g = MAX(peak_g, ?),
+                    max_speed = MAX(max_speed, ?)
+                WHERE id = ?
+                """,
+                (
+                    self._last_frame_ms or int(time.time() * 1000),
+                    self._last_uec,
+                    self._pending_ship_name,
+                    self._pending_sublight_m,
+                    self._pending_peak_g,
+                    self._pending_max_speed,
+                    self.active_session_id,
+                ),
+            )
+            self._pending_sublight_m = 0.0
+            self._flushed_uec = self._last_uec
+
+        self._dirty = False
+        self.conn.commit()
 
     def close(self) -> None:
-        self.conn.commit()
+        self.flush(force_session=True)
         self.conn.close()
 
     def _ensure_session(self, frame: dict[str, Any]) -> int:
@@ -217,7 +311,11 @@ class FlightRecorder:
         self._last_source = source
         self._current_loc_key = None
         self._current_visit_id = None
+        self._current_loc_node = None
+        self._last_anchor_node = None
+        self._jurisdiction_node = None
         self._qt_active = False
+        self._respawn_pending = False
         self._was_landed = None
         self._last_uec = actor.get("uec_balance")
         self._dr_x = 0.0
@@ -225,9 +323,14 @@ class FlightRecorder:
         self._pending_sublight_m = 0.0
         self._pending_peak_g = 0.0
         self._pending_max_speed = 0.0
+        self._pending_ship_name = vehicle.get("name", "")
+        self._flushed_uec = actor.get("uec_balance")
+        self._last_sample_stationary = False
+        self._last_flush_ms = now_ms
         return self.active_session_id
 
     def start_new_session(self) -> None:
+        self.flush(force_session=True)
         self.active_session_id = None
 
     def record_event(
@@ -240,11 +343,7 @@ class FlightRecorder:
     ) -> None:
         if self.active_session_id is None:
             return
-        self.conn.execute(
-            """
-            INSERT INTO timeline_events (session_id, ts_ms, kind, severity, title, detail, location_name)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
+        self._event_buffer.append(
             (
                 self.active_session_id,
                 ts_ms or int(time.time() * 1000),
@@ -253,8 +352,9 @@ class FlightRecorder:
                 title,
                 detail,
                 self._current_loc_name,
-            ),
+            )
         )
+        self._dirty = True
 
     def ingest(self, frame: dict[str, Any]) -> dict[str, Any]:
         """Process one 20 Hz frame and return live enriched map metadata."""
@@ -267,7 +367,45 @@ class FlightRecorder:
         vehicle = frame.get("vehicle") or {}
         qt = vehicle.get("quantum") or {}
 
-        # 1. Location hierarchy tracking (debounced ~6 frames / 300 ms)
+        # 0. Discrete life-cycle events FIRST (death / respawn / spawn must clear stale position & QT)
+        for ev in frame.get("events") or []:
+            if ev == "ACTOR_DEAD":
+                self.conn.execute(
+                    "UPDATE sessions SET deaths = deaths + 1 WHERE id = ?", (sid,)
+                )
+                self.record_event("death", "Pilot KIA", self._current_loc_name, "critical", now_ms)
+                self._qt_active = False
+                self._dr_anchor_uuid = None
+                self._dr_body_uuid = None
+                self._live_track = []
+                self._last_anchor_node = None
+                self._jurisdiction_node = None
+                self._respawn_pending = True
+                self._dirty = True
+            elif ev == "ACTOR_RESPAWN":
+                self.record_event("respawn", "Pilot Regenerated", self._current_loc_name, "info", now_ms)
+                self._qt_active = False
+                self._dr_anchor_uuid = None
+                self._dr_body_uuid = None
+                self._live_track = []
+                self._last_anchor_node = None
+                self._jurisdiction_node = None
+                self._current_loc_key = None
+                self._pending_loc_key = None
+                self._pending_loc_count = 0
+                self._respawn_pending = True
+            elif ev == "ACTOR_SPAWN":
+                self._dr_anchor_uuid = None
+                self._dr_body_uuid = None
+                self._live_track = []
+                self._current_loc_key = None
+                self._pending_loc_key = None
+                self._pending_loc_count = 0
+                self._respawn_pending = True
+            elif ev == "ACTOR_DOWNED":
+                self.record_event("downed", "Pilot Incapacitated", self._current_loc_name, "warning", now_ms)
+
+        # 1. Location hierarchy tracking (instant on spawn/respawn, debounced ~5 frames otherwise)
         loc_info = actor.get("location") or {}
         hierarchy = loc_info.get("hierarchy") or []
         if hierarchy:
@@ -280,7 +418,8 @@ class FlightRecorder:
                 else:
                     self._pending_loc_key = loc_key
                     self._pending_loc_count = 1
-                if self._pending_loc_count >= 5:
+                needed = 1 if (self._respawn_pending or self._current_loc_key is None) else 5
+                if self._pending_loc_count >= needed:
                     self._commit_location_change(sid, now_ms, hierarchy, loc_info)
                     self._current_loc_key = loc_key
                     self._pending_loc_key = None
@@ -294,15 +433,15 @@ class FlightRecorder:
             if not self._qt_active:
                 self._qt_active = True
                 self._qt_started_ms = now_ms
-                self._qt_origin_uuid = (
-                    self._current_loc_node["uuid"] if self._current_loc_node else None
-                )
-                self._qt_origin_name = self._current_loc_name or "Deep Space"
+                # Never treat the Star (0,0,0) as a QT origin — use last real anchor or None (mid-jump/deep space)
+                origin_node = self._last_anchor_node
+                self._qt_origin_uuid = origin_node["uuid"] if origin_node else None
+                self._qt_origin_name = origin_node["name"] if origin_node else "Deep Space"
                 dest_name = dest_obj["display_name"] if dest_obj else "Unknown Destination"
                 sys_hint = (
-                    self._current_loc_node.get("system")
-                    if self._current_loc_node
-                    else None
+                    (origin_node.get("system") if origin_node else None)
+                    or self._current_system
+                    or None
                 )
                 dest_node = self.catalog.match_name(dest_name, system_hint=sys_hint)
                 self._qt_dest_uuid = dest_node["uuid"] if dest_node else None
@@ -318,12 +457,17 @@ class FlightRecorder:
                     d = self.catalog.distance_between(self._qt_origin_uuid, self._qt_dest_uuid)
                     if d:
                         self._qt_start_dist_m = d
+                # If we started mid-jump from deep space, recenter onto the inbound QT fix
+                if origin_node is None and dest_node is not None:
+                    self._recenter_seq += 1
+                    self._recenter_reason = "qt_inbound"
             else:
                 if rem > self._qt_start_dist_m:
                     self._qt_start_dist_m = rem
                 self._qt_last_rem_m = rem
         elif self._qt_active:
             # Quantum jump completed!
+            self._qt_recently_ended_ms = now_ms
             duration_s = max(0.5, (now_ms - self._qt_started_ms) / 1000.0)
             traveled_m = max(0.0, self._qt_start_dist_m - self._qt_last_rem_m)
             if traveled_m <= 0:
@@ -366,6 +510,14 @@ class FlightRecorder:
                     severity="info",
                     ts_ms=now_ms,
                 )
+                self._dirty = True
+                self._overlay_version += 1
+            # Anchor at QT destination if we arrived close so dropping to system-only hierarchy never puts us in the sun
+            if self._qt_dest_uuid and self._qt_last_rem_m < 5_000_000.0:
+                dest_node = self.catalog.by_uuid.get(self._qt_dest_uuid)
+                if dest_node and dest_node.get("type") != "Star":
+                    self._last_anchor_node = dest_node
+                    self._jurisdiction_node = None
             self._qt_active = False
 
         # 3. Sub-light flight distance, landing/takeoff & dead-reckoning samples
@@ -373,6 +525,9 @@ class FlightRecorder:
             speed = float(vehicle.get("speed") or 0.0)
             g_force = abs(float(vehicle.get("g_force") or 0.0))
             is_landed = bool(vehicle.get("is_landed"))
+            v_name = vehicle.get("name") or ""
+            if v_name and not self._pending_ship_name:
+                self._pending_ship_name = v_name
 
             if qt_state != "TRAVELING" and speed < 2000.0:
                 dist = speed * dt_s
@@ -387,6 +542,7 @@ class FlightRecorder:
                 self._pending_peak_g = g_force
 
             if self._was_landed is not None and is_landed != self._was_landed:
+                self._last_sample_stationary = False
                 if is_landed:
                     self.conn.execute(
                         "UPDATE sessions SET landings = landings + 1 WHERE id = ?", (sid,)
@@ -398,6 +554,7 @@ class FlightRecorder:
                         severity="nominal",
                         ts_ms=now_ms,
                     )
+                    self._dirty = True
                 else:
                     self._dr_x = 0.0
                     self._dr_y = 0.0
@@ -408,13 +565,19 @@ class FlightRecorder:
                         severity="info",
                         ts_ms=now_ms,
                     )
+                    self._dirty = True
             self._was_landed = is_landed
 
-            # Sample flight profile at 2 Hz when airborne or near a planet
-            if (now_ms - self._last_sample_ms) >= 500 and (
-                not is_landed or vehicle.get("radar_altitude") is not None
+            # Sample flight profile at 2 Hz when airborne/moving (skip redundant parked samples)
+            is_stationary_landed = is_landed and speed < 0.5
+            should_sample = (not is_stationary_landed) or (not self._last_sample_stationary)
+            if (
+                should_sample
+                and (now_ms - self._last_sample_ms) >= 500
+                and (not is_landed or vehicle.get("radar_altitude") is not None)
             ):
                 self._last_sample_ms = now_ms
+                self._last_sample_stationary = is_stationary_landed
                 sh = vehicle.get("shields") or {}
                 anchor_uid = self._dr_anchor_uuid or (
                     self._current_loc_node["uuid"] if self._current_loc_node else None
@@ -425,14 +588,7 @@ class FlightRecorder:
                     if self._current_loc_node
                     else self._current_system
                 )
-                self.conn.execute(
-                    """
-                    INSERT INTO flight_samples (
-                        session_id, ts_ms, location_name, anchor_uuid, body_uuid, system_name,
-                        ship_name, speed, altitude, radar_altitude, vsi, heading, g_force,
-                        shields, health, dx_m, dy_m
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
+                self._sample_buffer.append(
                     (
                         sid,
                         now_ms,
@@ -440,7 +596,7 @@ class FlightRecorder:
                         anchor_uid,
                         body_uid,
                         sys_nm,
-                        vehicle.get("name", ""),
+                        v_name,
                         speed if qt_state != "TRAVELING" else 0.0,
                         vehicle.get("altitude"),
                         vehicle.get("radar_altitude"),
@@ -451,8 +607,9 @@ class FlightRecorder:
                         vehicle.get("health"),
                         round(self._dr_x, 1),
                         round(self._dr_y, 1),
-                    ),
+                    )
                 )
+                self._dirty = True
                 if qt_state != "TRAVELING" and vehicle.get("radar_altitude") is not None and anchor_uid:
                     self._live_track.append(
                         {
@@ -494,65 +651,89 @@ class FlightRecorder:
             )
             self._last_crime_stat = cs
 
-        for ev in frame.get("events") or []:
-            if ev == "ACTOR_DEAD":
-                self.conn.execute(
-                    "UPDATE sessions SET deaths = deaths + 1 WHERE id = ?", (sid,)
-                )
-                self.record_event("death", "Pilot KIA", self._current_loc_name, "critical", now_ms)
-            elif ev == "ACTOR_DOWNED":
-                self.record_event("downed", "Pilot Incapacitated", self._current_loc_name, "warning", now_ms)
-
-        # 5. Periodic session stats commit (once per second)
-        if (now_ms - self._last_flush_ms) >= 1000:
+        # 5. Batched disk flush (every 20s only when dirty, keeping HDD silent during gameplay)
+        if (now_ms - self._last_flush_ms) >= self.FLUSH_INTERVAL_MS:
             self._last_flush_ms = now_ms
-            ship_name = vehicle.get("name") or ""
-            self.conn.execute(
-                """
-                UPDATE sessions
-                SET ended_at_ms = ?,
-                    end_uec = COALESCE(?, end_uec),
-                    primary_ship = CASE WHEN primary_ship = '' THEN ? ELSE primary_ship END,
-                    sublight_distance_m = sublight_distance_m + ?,
-                    peak_g = MAX(peak_g, ?),
-                    max_speed = MAX(max_speed, ?)
-                WHERE id = ?
-                """,
-                (
-                    now_ms,
-                    self._last_uec,
-                    ship_name,
-                    self._pending_sublight_m,
-                    self._pending_peak_g,
-                    self._pending_max_speed,
-                    sid,
-                ),
-            )
-            self._pending_sublight_m = 0.0
-            self.conn.commit()
+            self.flush(force_session=False)
 
-        # Return live map interpolation metadata for the UI
+        # Return live map interpolation metadata for the UI (never snaps deep-space pilot into the star!)
         qt_progress = None
         if self._qt_active and self._qt_start_dist_m > 0:
             qt_progress = max(
                 0.0, min(1.0, 1.0 - (self._qt_last_rem_m / self._qt_start_dist_m))
             )
 
+        effective_system = (
+            (self._qt_system if self._qt_active and self._qt_system else None)
+            or (self._current_loc_node.get("system") if self._current_loc_node else None)
+            or (self._last_anchor_node.get("system") if self._last_anchor_node else None)
+            or (self._current_system or None)
+        )
+
+        # Classify nav fix honestly so deep-space / mid-QT / jurisdiction-only states never draw in the sun
+        anchor = (
+            self._last_anchor_node
+            if self._last_anchor_node and self._last_anchor_node.get("system") == effective_system
+            else None
+        )
+        if self._qt_active and self._qt_dest_uuid:
+            position_fix = "qt_interpolated" if self._qt_origin_uuid else "qt_inbound"
+            loc_uuid = anchor["uuid"] if anchor else None
+            loc_label = self._current_loc_name or "Quantum Travel"
+        elif self._dr_anchor_uuid:
+            position_fix = "dead_reckoning"
+            loc_uuid = self._dr_anchor_uuid
+            loc_label = self._current_loc_name or (anchor["name"] if anchor else "Surface")
+        elif anchor:
+            position_fix = (
+                "departed"
+                if (self._current_loc_node and self._current_loc_node.get("type") == "Star")
+                else "exact"
+            )
+            loc_uuid = anchor["uuid"]
+            loc_label = anchor["name"] if position_fix == "departed" else self._current_loc_name
+        elif self._jurisdiction_node:
+            position_fix = "jurisdiction_region"
+            loc_uuid = self._jurisdiction_node["uuid"]
+            loc_label = f"{self._jurisdiction_node['name']} Sector"
+        else:
+            position_fix = "deep_space"
+            loc_uuid = None
+            loc_label = f"{(effective_system or 'Deep').title()} Deep Space"
+
         return {
             "session_id": sid,
-            "location_uuid": self._current_loc_node["uuid"] if self._current_loc_node else None,
-            "location_name": self._current_loc_name,
-            "system": self._current_loc_node.get("system") if self._current_loc_node else None,
+            "position_fix": position_fix,
+            "location_uuid": loc_uuid,
+            "location_name": loc_label,
+            "system": effective_system,
             "qt_active": self._qt_active,
             "qt_origin_uuid": self._qt_origin_uuid,
             "qt_dest_uuid": self._qt_dest_uuid,
             "qt_progress": qt_progress,
+            "qt_remaining_m": self._qt_last_rem_m if self._qt_active else None,
             "dr_anchor_uuid": self._dr_anchor_uuid,
             "dr_body_uuid": self._dr_body_uuid,
             "dr_dx_m": round(self._dr_x, 1),
             "dr_dy_m": round(self._dr_y, 1),
             "live_track": self._live_track[-120:],
+            "recenter_seq": self._recenter_seq,
+            "recenter_reason": self._recenter_reason,
+            "overlay_version": self._overlay_version,
         }
+
+    def _match_jurisdiction_node(
+        self, jurisdiction: str | None, system_name: str
+    ) -> dict[str, Any] | None:
+        if not jurisdiction:
+            return None
+        low = jurisdiction.lower()
+        for hint, (body_name, sys_hint) in _JURISDICTION_BODY_HINTS.items():
+            if hint in low:
+                node = self.catalog.match_name(body_name, system_hint=system_name or sys_hint)
+                if node and node.get("type") != "Star":
+                    return node
+        return None
 
     def _find_body_uuid(self, node: dict[str, Any] | None) -> str | None:
         cur = node
@@ -605,23 +786,73 @@ class FlightRecorder:
             ),
         )
         prev_system = self._current_system
+        prev_anchor = self._last_anchor_node
         prev_uid = self._current_loc_node["uuid"] if self._current_loc_node else None
         self._current_visit_id = int(cur.lastrowid)
         self._current_loc_node = node
         self._current_loc_name = display_name
-        # Reset local dead-reckoning origin whenever arriving at a new planetary POI/outpost
-        if node and node["uuid"] != prev_uid:
-            body_uid = self._find_body_uuid(node)
-            if body_uid:
-                self._dr_anchor_uuid = node["uuid"]
-                self._dr_body_uuid = body_uid
-                self._dr_x = 0.0
-                self._dr_y = 0.0
-                self._live_track = []
-            else:
+
+        is_star = bool(node and node.get("type") == "Star")
+
+        if node and not is_star:
+            # Real non-Star location fix acquired!
+            recenter_reason = ""
+            if self._respawn_pending:
+                recenter_reason = "respawn"
+            elif prev_system and system_name and prev_system != system_name:
+                recenter_reason = "system_transit"
+            elif prev_anchor is None:
+                recenter_reason = "initial_fix"
+            elif (now_ms - self._qt_recently_ended_ms) > 10_000 and prev_anchor["uuid"] != node["uuid"]:
+                # Detect sudden >500 km jumps outside QT (respawn, prison transfer, bed-log relog)
+                dist = math.sqrt(
+                    (node["x"] - prev_anchor["x"]) ** 2
+                    + (node["y"] - prev_anchor["y"]) ** 2
+                    + (node["z"] - prev_anchor["z"]) ** 2
+                )
+                if dist > 500_000.0:
+                    recenter_reason = "relocated"
+
+            if recenter_reason:
+                self._recenter_seq += 1
+                self._recenter_reason = recenter_reason
+
+            self._last_anchor_node = node
+            self._jurisdiction_node = None
+            self._respawn_pending = False
+
+            # Reset local dead-reckoning origin whenever arriving at a new planetary POI/outpost
+            if node["uuid"] != prev_uid:
+                body_uid = self._find_body_uuid(node)
+                if body_uid:
+                    self._dr_anchor_uuid = node["uuid"]
+                    self._dr_body_uuid = body_uid
+                    self._dr_x = 0.0
+                    self._dr_y = 0.0
+                    self._live_track = []
+                else:
+                    self._dr_anchor_uuid = None
+                    self._dr_body_uuid = None
+                    self._live_track = []
+        else:
+            # Hierarchy only resolved to a Star (deep space / bed-log / departed station zone)
+            same_sys_anchor = (
+                self._last_anchor_node is not None
+                and self._last_anchor_node.get("system") == system_name
+                and not self._respawn_pending
+            )
+            if not same_sys_anchor:
+                self._last_anchor_node = None
                 self._dr_anchor_uuid = None
                 self._dr_body_uuid = None
                 self._live_track = []
+                self._jurisdiction_node = self._match_jurisdiction_node(
+                    loc_info.get("jurisdiction"), system_name
+                )
+                if prev_system and system_name and prev_system != system_name:
+                    self._recenter_seq += 1
+                    self._recenter_reason = "system_transit"
+
         if system_name:
             self._current_system = system_name
             if prev_system and prev_system != system_name:
@@ -632,12 +863,14 @@ class FlightRecorder:
                     severity="info",
                     ts_ms=now_ms,
                 )
-        self.conn.commit()
+        self._overlay_version += 1
+        self._dirty = True
 
     # ── Read Queries for REST API ──────────────────────────────────────────
 
     def get_map_overlay_data(self) -> dict[str, Any]:
         """Return visited location counts + aggregated quantum jump arcs for the Starmap."""
+        self.flush(force_session=False)
         visits = self.conn.execute(
             """
             SELECT location_uuid, location_name, system_name,
@@ -708,6 +941,7 @@ class FlightRecorder:
         }
 
     def list_sessions(self, limit: int = 40) -> list[dict[str, Any]]:
+        self.flush(force_session=True)
         rows = self.conn.execute(
             """
             SELECT * FROM sessions
@@ -737,6 +971,7 @@ class FlightRecorder:
         return out
 
     def get_session_detail(self, session_id: int) -> dict[str, Any] | None:
+        self.flush(force_session=True)
         row = self.conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
         if not row:
             return None
@@ -787,6 +1022,7 @@ class FlightRecorder:
 
     def get_passport(self) -> dict[str, Any]:
         """Compute Exploration Passport completion across all systems."""
+        self.flush(force_session=True)
         visited_rows = self.conn.execute(
             """
             SELECT location_uuid, COUNT(*) AS visits, MAX(entered_at_ms) AS last_visit_ms
@@ -877,6 +1113,9 @@ class FlightRecorder:
         }
 
     def clear_all_data(self) -> None:
+        self._sample_buffer.clear()
+        self._event_buffer.clear()
+        self._dirty = False
         self.conn.executescript(
             """
             DELETE FROM timeline_events;

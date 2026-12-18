@@ -47,7 +47,13 @@ def main() -> None:
 
         threading.Thread(target=_open, daemon=True).start()
 
-    uvicorn.run("startrail.server:app", host=args.host, port=args.port, log_level="info")
+    uvicorn.run(
+        "startrail.server:app",
+        host=args.host,
+        port=args.port,
+        log_level="warning",
+        access_log=False,
+    )
 
 
 if __name__ == "__main__":

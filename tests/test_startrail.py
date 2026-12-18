@@ -194,6 +194,10 @@ def test_flight_recorder_sqlite_persistence(tmp_path: Path) -> None:
     # Verify Nyx PTU scenario records planetary aviation track anchored to Shubin Complex FOE-759
     ptu_catalog = StarmapCatalog(channel="ptu")
     ptu_rec = FlightRecorder(ptu_catalog, db_path=tmp_path / "nyx_ptu.db")
+    # Confirm WAL mode is active (low-I/O HDD-friendly journaling)
+    jm = ptu_rec.conn.execute("PRAGMA journal_mode;").fetchone()[0]
+    assert str(jm).lower() == "wal"
+
     for i in range(74 * 5):
         frame = _build_nyx_ptu_tour_frame(i * 0.2, i + 1, ptu_catalog)
         frame["timestamp_ms"] = base_ms + i * 200
@@ -271,3 +275,107 @@ def test_fastapi_endpoints() -> None:
             assert _wait_alert_type(ws1) == "alerts_visual"
             assert _wait_alert_type(ws2) == "alerts_visual"
             assert _wait_alert_type(ws3) == "alerts"
+
+
+def test_respawn_and_deep_space_nav_fixes(tmp_path: Path) -> None:
+    catalog = StarmapCatalog()
+    rec = FlightRecorder(catalog, db_path=tmp_path / "navfix.db")
+    base_ms = 1_760_000_000_000
+
+    # 1. Bed-log in lawless deep space (hierarchy is Star-only): NEVER snap inside the sun!
+    m1 = rec.ingest(
+        {
+            "source": "live",
+            "timestamp_ms": base_ms,
+            "actor": {
+                "player_name": "Pilot",
+                "location": {
+                    "hierarchy": [{"id": "stanton", "display_name": "Stanton"}],
+                    "jurisdiction": None,
+                    "armistice_zone": False,
+                },
+            },
+            "vehicle": {"name": "Zeus ES", "speed": 0.0, "heading": 90.0},
+            "events": [],
+        }
+    )
+    assert m1["position_fix"] == "deep_space"
+    assert m1["location_uuid"] is None
+    assert m1["system"] == "stanton"
+
+    # 2. Starting mid-Quantum-Jump from deep space -> honest inbound closing fix (no Star origin!)
+    m2 = rec.ingest(
+        {
+            "source": "live",
+            "timestamp_ms": base_ms + 500,
+            "actor": {
+                "player_name": "Pilot",
+                "location": {
+                    "hierarchy": [{"id": "stanton", "display_name": "Stanton"}],
+                    "jurisdiction": None,
+                    "armistice_zone": False,
+                },
+            },
+            "vehicle": {
+                "name": "Zeus ES",
+                "speed": 0.0,
+                "heading": 120.0,
+                "quantum": {
+                    "state": "TRAVELING",
+                    "destination": {"id": "daymar", "display_name": "Daymar"},
+                    "remaining_distance_m": 14_000_000_000.0,
+                    "eta_seconds": 30.0,
+                },
+            },
+            "events": [],
+        }
+    )
+    assert m2["position_fix"] == "qt_inbound"
+    assert m2["qt_origin_uuid"] is None
+    assert m2["qt_dest_uuid"] is not None
+    assert m2["qt_remaining_m"] == 14_000_000_000.0
+    seq_after_qt = m2["recenter_seq"]
+    assert seq_after_qt >= 1
+
+    # 3. Death -> Respawn at Lorville: clears QT/DR and triggers immediate auto-recenter!
+    rec.ingest(
+        {
+            "source": "live",
+            "timestamp_ms": base_ms + 1500,
+            "actor": {
+                "player_name": "Pilot",
+                "location": {
+                    "hierarchy": [{"id": "stanton", "display_name": "Stanton"}],
+                    "jurisdiction": None,
+                    "armistice_zone": False,
+                },
+            },
+            "vehicle": None,
+            "events": ["ACTOR_DEAD"],
+        }
+    )
+    m4 = rec.ingest(
+        {
+            "source": "live",
+            "timestamp_ms": base_ms + 5000,
+            "actor": {
+                "player_name": "Pilot",
+                "location": {
+                    "hierarchy": [
+                        {"id": "stanton", "display_name": "Stanton"},
+                        {"id": "hurston", "display_name": "Hurston"},
+                        {"id": "lorville", "display_name": "Lorville"},
+                    ],
+                    "jurisdiction": "Hurston Dynamics",
+                    "armistice_zone": True,
+                },
+            },
+            "vehicle": None,
+            "events": ["ACTOR_RESPAWN"],
+        }
+    )
+    assert m4["qt_active"] is False
+    assert m4["location_name"] == "Lorville"
+    assert m4["recenter_seq"] > seq_after_qt
+    assert m4["recenter_reason"] == "respawn"
+    rec.close()

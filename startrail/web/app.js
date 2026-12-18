@@ -22,6 +22,8 @@ let passportData = null;
 let passportSystem = "stanton";
 let bannerTimer = null;
 let lastOverlaySync = 0;
+let lastOverlayVersion = -1;
+let lastRecenterSeq = 0;
 let activeWs = null;
 let wsReconnectTimer = null;
 
@@ -105,6 +107,8 @@ function switchView(viewName) {
   document.querySelectorAll(".view").forEach((sec) => {
     sec.classList.toggle("active", sec.id === `view-${viewName}`);
   });
+
+  if (starmap) starmap.setActive(viewName === "starmap");
 
   if (viewName === "starmap" && starmap) {
     starmap._resize();
@@ -693,23 +697,52 @@ function applyTelemetryFrame(frame, mapMeta) {
   armEl.className = `dh-pill ${loc.armistice_zone ? "text-mint" : "text-gold"}`;
 
   if (starmap) {
-    // Auto-switch Starmap on initial spawn into the verse, Jump Gate system transition, or Follow mode
+    // Auto-switch Starmap & rescroll camera on respawn, relocation, initial nav fix, or Jump Gate transit
     const liveSys = (mapMeta?.system || "").toLowerCase();
-    if (liveSys && liveSys !== lastPlayerSystem) {
+    const recSeq = mapMeta?.recenter_seq || 0;
+    const shouldRecenter = recSeq > lastRecenterSeq;
+    const reason = mapMeta?.recenter_reason || "";
+    if (shouldRecenter) lastRecenterSeq = recSeq;
+
+    const systemChanged = Boolean(liveSys && liveSys !== lastPlayerSystem);
+    if (systemChanged) {
       const prevSys = lastPlayerSystem;
       lastPlayerSystem = liveSys;
       if (liveSys !== currentSystem) {
         loadStarmap(liveSys).then(() => {
           starmap.setLiveTelemetry(frame, mapMeta);
-          if (starmap.followShip) starmap.setFollowShip(true);
+          starmap.focusLiveShip();
         });
         if (prevSys) {
           showAlertToast({
             severity: "info",
-            badge: "SYSTEM TRANSIT",
-            text: `Entered ${liveSys.toUpperCase()} system`,
+            badge: reason === "respawn" ? "REGENERATED" : "SYSTEM TRANSIT",
+            text:
+              reason === "respawn"
+                ? `Regenerated in ${liveSys.toUpperCase()} (${mapMeta?.location_name || "Clinic"})`
+                : `Entered ${liveSys.toUpperCase()} system`,
           });
         }
+      } else if (shouldRecenter) {
+        starmap.setLiveTelemetry(frame, mapMeta);
+        starmap.focusLiveShip();
+      }
+    } else if (shouldRecenter) {
+      if (liveSys && liveSys !== currentSystem) {
+        loadStarmap(liveSys).then(() => {
+          starmap.setLiveTelemetry(frame, mapMeta);
+          starmap.focusLiveShip();
+        });
+      } else {
+        starmap.setLiveTelemetry(frame, mapMeta);
+        starmap.focusLiveShip();
+      }
+      if (reason === "respawn" || reason === "relocated") {
+        showAlertToast({
+          severity: "info",
+          badge: reason === "respawn" ? "REGENERATED" : "RELOCATED",
+          text: `Map recentered to ${mapMeta?.location_name || "new location"}`,
+        });
       }
     } else if (starmap.followShip && liveSys && liveSys !== currentSystem) {
       loadStarmap(liveSys).then(() => {
@@ -719,9 +752,13 @@ function applyTelemetryFrame(frame, mapMeta) {
     }
 
     starmap.setLiveTelemetry(frame, mapMeta);
+
+    // Event-driven overlay refresh: only query /api/starmap when visits/jumps/tracks actually changed!
+    const ovVer = mapMeta?.overlay_version ?? 0;
     const now = performance.now();
-    if (activeView === "starmap" && now - lastOverlaySync > 4000) {
+    if (activeView === "starmap" && !document.hidden && ovVer !== lastOverlayVersion && now - lastOverlaySync > 2500) {
       lastOverlaySync = now;
+      lastOverlayVersion = ovVer;
       apiJson(`/api/starmap?system=${encodeURIComponent(currentSystem)}`)
         .then((d) => {
           starmap.setOverlay(d.overlay);
