@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>StarTrail — Holographic Flight Log &amp; GPWS Co-Pilot</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Exo+2:wght@300;400;500;600&family=IBM+Plex+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div id="app" class="cosmos-shell">
+    <!-- FLOATING TRANSLUCENT TOP NAV (NO HEAVY BAR) -->
+    <header class="float-header">
+      <div class="header-left">
+        <div class="brand-lockup">
+          <svg class="brand-sigil" viewBox="0 0 32 32" width="24" height="24" aria-hidden="true">
+            <circle cx="16" cy="16" r="13" fill="none" stroke="rgba(82,200,255,0.35)" stroke-width="1"/>
+            <path d="M5 21 C 11 19, 17 12, 26 7" fill="none" stroke="#F4B860" stroke-width="1.8" stroke-linecap="round"/>
+            <circle cx="26" cy="7" r="2.5" fill="#52C8FF"/>
+            <circle cx="5" cy="21" r="1.8" fill="#F4B860"/>
+          </svg>
+          <span class="brand-name">StarTrail</span>
+        </div>
+        <span id="conn-pill" class="conn-pill pill-dim">
+          <span class="conn-dot"></span>
+          <span id="conn-label">Connecting</span>
+        </span>
+      </div>
+
+      <nav class="spatial-nav" role="tablist" aria-label="Views">
+        <button class="nav-link active" data-view="starmap" role="tab" aria-selected="true">Starmap</button>
+        <button class="nav-link" data-view="logbook" role="tab" aria-selected="false">Logbook</button>
+        <button class="nav-link" data-view="passport" role="tab" aria-selected="false">Passport</button>
+        <button class="nav-link" data-view="copilot" role="tab" aria-selected="false">Co-Pilot</button>
+        <button class="nav-link" data-view="setup" role="tab" aria-selected="false">Setup</button>
+      </nav>
+
+      <div class="header-right">
+        <div class="mini-telemetry">
+          <span id="hdr-ship" class="mt-ship">—</span>
+          <span class="mt-sep">·</span>
+          <span id="hdr-loc" class="mt-loc">—</span>
+          <span class="mt-sep">·</span>
+          <span id="hdr-uec" class="mt-uec">—</span>
+        </div>
+        <button id="btn-audio-arm" class="audio-pill" title="Arm or mute GPWS and Co-Pilot audio">
+          <span class="audio-wave" aria-hidden="true"><i></i><i></i><i></i></span>
+          <span id="audio-arm-label">Arm Voice</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- FLOATING GPWS / CO-PILOT CALLOUT TOAST -->
+    <div id="alert-toast" class="alert-toast hidden" aria-live="assertive">
+      <span id="alert-toast-badge" class="toast-badge">ALERT</span>
+      <span id="alert-toast-text" class="toast-text"></span>
+    </div>
+
+    <!-- MAIN FULL-BLEED CANVAS -->
+    <main class="stage">
+      <!-- STARMAP VIEW -->
+      <section id="view-starmap" class="view active">
+        <div class="starmap-viewport">
+          <canvas id="starmap-canvas"></canvas>
+
+          <!-- Unboxed Floating Diegetic Flight HUD (Left Edge) -->
+          <div class="diegetic-hud">
+            <div class="dh-heading-block">
+              <svg class="compass-arc" viewBox="0 0 140 54" width="140" height="54" aria-hidden="true">
+                <path d="M 12 46 A 64 64 0 0 1 128 46" fill="none" stroke="rgba(126,184,226,0.22)" stroke-width="1.2"/>
+                <path id="hdg-arc-fill" d="M 12 46 A 64 64 0 0 1 128 46" fill="none" stroke="#52C8FF" stroke-width="1.8" stroke-dasharray="130" stroke-dashoffset="65"/>
+                <polygon points="70,8 73,14 67,14" fill="#52C8FF"/>
+              </svg>
+              <div class="dh-hdg-val" id="hud-hdg">000°</div>
+              <div class="dh-hdg-sub" id="hud-jurisdiction">OPEN SPACE</div>
+            </div>
+
+            <div class="dh-readouts">
+              <div class="dh-metric">
+                <span class="dh-k">VELOCITY</span>
+                <span class="dh-v" id="hud-vel">0 m/s</span>
+              </div>
+              <div class="dh-metric">
+                <span class="dh-k">RADAR AGL</span>
+                <span class="dh-v" id="hud-ragl">SPACE</span>
+              </div>
+              <div class="dh-metric">
+                <span class="dh-k">VSI / G</span>
+                <span class="dh-v"><span id="hud-vsi">0.0</span> <span class="dh-dim">/</span> <span id="hud-g">1.0G</span></span>
+              </div>
+            </div>
+
+            <div class="dh-bars">
+              <div class="thin-bar">
+                <span>H2</span>
+                <div class="thin-track"><div id="bar-h2" class="thin-fill fill-gold" style="width:0%"></div></div>
+              </div>
+              <div class="thin-bar">
+                <span>QT</span>
+                <div class="thin-track"><div id="bar-qt" class="thin-fill fill-holo" style="width:0%"></div></div>
+              </div>
+              <div class="thin-bar">
+                <span>SHD</span>
+                <div class="thin-track"><div id="bar-shd" class="thin-fill fill-mint" style="width:0%"></div></div>
+              </div>
+            </div>
+
+            <div id="hud-qt-strip" class="dh-qt hidden">
+              <div class="dh-qt-top">
+                <span id="hud-qt-dest" class="dh-qt-dest">QUANTUM</span>
+                <span id="hud-qt-eta" class="dh-qt-eta">—</span>
+              </div>
+              <div class="thin-track"><div id="bar-qt-prog" class="thin-fill fill-holo" style="width:0%"></div></div>
+            </div>
+
+            <div class="dh-status-line">
+              <span id="hud-armistice" class="dh-pill">OPEN SPACE</span>
+              <span id="map-scale-text" class="dh-scale">SCALE —</span>
+            </div>
+          </div>
+
+          <!-- Floating Bottom-Center Glass Dock -->
+          <div class="map-dock">
+            <div class="dock-segment" id="system-switcher">
+              <button class="dock-btn active" data-system="stanton">Stanton</button>
+              <button class="dock-btn" data-system="pyro">Pyro</button>
+              <button class="dock-btn" data-system="nyx">Nyx</button>
+            </div>
+
+            <div class="dock-divider"></div>
+
+            <div class="dock-search">
+              <input id="map-search-input" type="text" placeholder="Locate planet, moon, station…" autocomplete="off" />
+              <div id="map-search-results" class="dock-search-results hidden"></div>
+            </div>
+
+            <div class="dock-divider"></div>
+
+            <div class="dock-segment">
+              <button class="dock-btn active" data-layer="trails">Trails</button>
+              <button class="dock-btn active" data-layer="orbits">Orbits</button>
+              <button class="dock-btn active" data-layer="pois">POIs</button>
+              <button class="dock-btn active" data-layer="heatmap">Visited</button>
+            </div>
+
+            <div class="dock-divider"></div>
+
+            <div class="dock-segment">
+              <button id="btn-map-follow" class="dock-btn">Follow</button>
+              <button id="btn-map-reset" class="dock-btn">Reset</button>
+              <button id="btn-legs-toggle" class="dock-btn">Legs <span id="map-arc-count" class="dock-count">0</span></button>
+            </div>
+          </div>
+
+          <!-- Contextual Slide-In Glass Inspector (hidden until a body or Legs is selected) -->
+          <aside id="map-inspector" class="glass-sheet hidden">
+            <div class="sheet-head">
+              <div>
+                <div id="dossier-type" class="sheet-kicker">OBJECT</div>
+                <h3 id="dossier-title" class="sheet-title">—</h3>
+              </div>
+              <button id="btn-close-inspector" class="icon-close" aria-label="Close inspector">×</button>
+            </div>
+            <div id="dossier-body" class="sheet-body"></div>
+          </aside>
+
+          <!-- Contextual Floating Quantum Legs Sheet -->
+          <aside id="legs-sheet" class="glass-sheet legs-sheet hidden">
+            <div class="sheet-head">
+              <div>
+                <div class="sheet-kicker">RECORDED ROUTES</div>
+                <h3 class="sheet-title">Quantum Legs</h3>
+              </div>
+              <button id="btn-close-legs" class="icon-close" aria-label="Close legs">×</button>
+            </div>
+            <div id="map-arcs-list" class="legs-list"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- LOGBOOK VIEW (FLIGHTY-INSPIRED OPEN EDITORIAL CANVAS) -->
+      <section id="view-logbook" class="view">
+        <div class="editorial-split">
+          <aside class="sortie-rail">
+            <div class="rail-head">
+              <span class="rail-title">Recorded Sorties</span>
+              <button id="btn-refresh-sessions" class="ghost-btn">Sync</button>
+            </div>
+            <div id="session-list" class="sortie-list"></div>
+          </aside>
+
+          <div class="sortie-canvas">
+            <div id="session-detail-empty" class="quiet-empty">
+              Select a flight on the left to view route legs, atmospheric descent profile, and telemetry events.
+            </div>
+
+            <div id="session-detail" class="sortie-detail hidden">
+              <div class="sortie-hero">
+                <div>
+                  <div id="det-meta" class="eyebrow">SORTIE</div>
+                  <h1 id="det-title" class="display-title">—</h1>
+                  <div id="det-route-line" class="route-subtitle">—</div>
+                </div>
+                <div class="hero-right-metric">
+                  <div id="det-qt" class="giant-num text-holo">0.00 Gm</div>
+                  <div class="eyebrow">QUANTUM DISTANCE</div>
+                </div>
+              </div>
+
+              <div class="open-metrics">
+                <div class="om-item">
+                  <span class="om-val" id="det-dur">—</span>
+                  <span class="om-lbl">Duration</span>
+                </div>
+                <div class="om-item">
+                  <span class="om-val" id="det-sub">—</span>
+                  <span class="om-lbl">Sub-Light</span>
+                </div>
+                <div class="om-item">
+                  <span class="om-val" id="det-land">0</span>
+                  <span class="om-lbl">Touchdowns</span>
+                </div>
+                <div class="om-item">
+                  <span class="om-val text-gold" id="det-peak">—</span>
+                  <span class="om-lbl">Peak G / Speed</span>
+                </div>
+                <div class="om-item">
+                  <span class="om-val" id="det-uec">—</span>
+                  <span class="om-lbl">Net aUEC</span>
+                </div>
+                <div class="om-item">
+                  <span class="om-val" id="det-shard">—</span>
+                  <span class="om-lbl">Shard / Mode</span>
+                </div>
+              </div>
+
+              <div class="open-charts">
+                <div class="chart-section">
+                  <div class="section-bar">
+                    <span class="section-label">Atmospheric Descent &amp; Speed Profile</span>
+                    <span id="chart-hover-readout" class="section-hint">Hover curve to inspect</span>
+                  </div>
+                  <div class="open-canvas-wrap">
+                    <canvas id="profile-chart"></canvas>
+                  </div>
+                </div>
+                <div class="chart-section">
+                  <div class="section-bar">
+                    <span class="section-label">Local Dead-Reckoned Path</span>
+                    <span class="section-hint">Relative meters</span>
+                  </div>
+                  <div class="open-canvas-wrap">
+                    <canvas id="dr-track-chart"></canvas>
+                  </div>
+                </div>
+              </div>
+
+              <div class="open-two-col">
+                <div>
+                  <div class="section-bar">
+                    <span class="section-label">Quantum Jumps</span>
+                    <span id="det-jumps-count" class="section-hint">0</span>
+                  </div>
+                  <div id="det-jumps-list" class="clean-list"></div>
+                </div>
+                <div>
+                  <div class="section-bar">
+                    <span class="section-label">Flight Timeline</span>
+                    <span id="det-events-count" class="section-hint">0</span>
+                  </div>
+                  <div id="det-events-list" class="timeline-feed"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- PASSPORT VIEW (ASTRONOMICAL ATLAS) -->
+      <section id="view-passport" class="view">
+        <div class="atlas-scroll">
+          <div class="atlas-hero">
+            <div class="radial-progress-wrap">
+              <svg viewBox="0 0 120 120" width="112" height="112" aria-hidden="true">
+                <circle cx="60" cy="60" r="50" fill="none" stroke="rgba(126,184,226,0.12)" stroke-width="5"/>
+                <circle id="pass-ring" cx="60" cy="60" r="50" fill="none" stroke="#F4B860" stroke-width="5"
+                        stroke-linecap="round" stroke-dasharray="314.16" stroke-dashoffset="314.16"
+                        transform="rotate(-90 60 60)"/>
+              </svg>
+              <div class="radial-center">
+                <span id="pass-pct" class="radial-pct">0%</span>
+                <span class="radial-lbl">CHARTED</span>
+              </div>
+            </div>
+
+            <div class="atlas-intro">
+              <div class="eyebrow">VERSE EXPLORATION ATLAS</div>
+              <h1 class="display-title">Celestial Passport</h1>
+              <p id="pass-counts" class="soft-copy">0 of 0 major worlds, stations, and jump points logged</p>
+            </div>
+
+            <div class="atlas-odometer">
+              <div class="om-item"><span class="om-val text-holo" id="career-qt">0.00 Gm</span><span class="om-lbl">Lifetime QT</span></div>
+              <div class="om-item"><span class="om-val" id="career-sub">0.0 km</span><span class="om-lbl">Sub-Light</span></div>
+              <div class="om-item"><span class="om-val" id="career-sessions">0</span><span class="om-lbl">Sorties</span></div>
+              <div class="om-item"><span class="om-val" id="career-landings">0</span><span class="om-lbl">Touchdowns</span></div>
+              <div class="om-item"><span class="om-val text-gold" id="career-g">0.0G</span><span class="om-lbl">Record G</span></div>
+            </div>
+          </div>
+
+          <div class="atlas-tabs" id="passport-sys-tabs"></div>
+          <div id="passport-system-body" class="atlas-body"></div>
+        </div>
+      </section>
+
+      <!-- CO-PILOT & GPWS VOICE STUDIO VIEW -->
+      <section id="view-copilot" class="view">
+        <div class="studio-layout">
+          <!-- Left + Center main scrollable workspace -->
+          <div class="studio-main">
+            <!-- Open Live Avionics Strip (Shields + Annunciators + Environment) -->
+            <div class="live-avionics-band">
+              <div class="shield-holo">
+                <svg id="shield-svg" viewBox="0 0 220 184" width="152" height="128" aria-label="Shield quadrant telemetry">
+                  <path id="sh-arc-0" d="M 60 52 A 60 60 0 0 1 160 52" fill="none" stroke="#52C8FF" stroke-width="6" stroke-linecap="round"/>
+                  <path id="sh-arc-1" d="M 160 132 A 60 60 0 0 1 60 132" fill="none" stroke="#52C8FF" stroke-width="6" stroke-linecap="round"/>
+                  <path id="sh-arc-2" d="M 52 124 A 60 60 0 0 1 52 60" fill="none" stroke="#52C8FF" stroke-width="6" stroke-linecap="round"/>
+                  <path id="sh-arc-3" d="M 168 60 A 60 60 0 0 1 168 124" fill="none" stroke="#52C8FF" stroke-width="6" stroke-linecap="round"/>
+                  <polygon points="110,50 126,94 144,118 121,114 115,129 105,129 99,114 76,118 94,94" fill="rgba(82,200,255,0.10)" stroke="rgba(160,210,245,0.55)" stroke-width="1.2"/>
+                  <text id="sh-txt-0" x="110" y="24" text-anchor="middle" class="svg-num">100%</text>
+                  <text id="sh-txt-1" x="110" y="170" text-anchor="middle" class="svg-num">100%</text>
+                  <text id="sh-txt-2" x="20" y="96" text-anchor="middle" class="svg-num">100%</text>
+                  <text id="sh-txt-3" x="200" y="96" text-anchor="middle" class="svg-num">100%</text>
+                </svg>
+              </div>
+
+              <div class="annunciator-strip-wrap">
+                <div class="section-bar tight">
+                  <span class="section-label">Live Ship &amp; Environment</span>
+                  <span id="cp-hull-pct" class="section-hint">HULL —</span>
+                </div>
+                <div id="annunciator-grid" class="ann-strip">
+                  <span class="ann-pill" data-lamp="pwr">PWR</span>
+                  <span class="ann-pill" data-lamp="wpn">WPN</span>
+                  <span class="ann-pill" data-lamp="thr">THR</span>
+                  <span class="ann-pill" data-lamp="shld">SHLD</span>
+                  <span class="ann-pill" data-lamp="cool">COOL</span>
+                  <span class="ann-pill" data-lamp="qdrv">QDRV</span>
+                  <span class="ann-pill" data-lamp="radr">RADR</span>
+                  <span class="ann-pill" data-lamp="prox">PROX</span>
+                  <span class="ann-pill" data-lamp="hit">HIT</span>
+                  <span class="ann-pill" data-lamp="misl">MISL</span>
+                </div>
+                <div class="inline-vitals">
+                  <span>ATMO <strong id="cp-breathable">—</strong></span>
+                  <span>TEMP <strong id="cp-temp">—</strong></span>
+                  <span>RAD <strong id="cp-rad">—</strong></span>
+                  <span>GEAR <strong id="cp-gear">—</strong></span>
+                  <span>O2 <strong id="cp-o2">—</strong></span>
+                  <span>DECOY <strong id="cp-decoy">—</strong></span>
+                  <span>SRV <strong id="dbg-sfps">—</strong></span>
+                </div>
+              </div>
+            </div>
+
+            <!-- Voice & Persona Studio -->
+            <div class="studio-block">
+              <div class="section-bar">
+                <span class="section-label">Voice &amp; Synthesis</span>
+                <div class="inline-actions">
+                  <button id="btn-preview-voice" class="ghost-btn">Preview Voice</button>
+                  <button id="btn-descent-check" class="accent-btn">Run GPWS Descent Check (500 → 10m)</button>
+                </div>
+              </div>
+
+              <div class="voice-controls-row">
+                <div class="field-col">
+                  <label>VOICE PERSONA</label>
+                  <div class="pill-group" id="cp-persona-group">
+                    <button class="pill-btn" data-persona="betty">Betty</button>
+                    <button class="pill-btn" data-persona="ship_ai">Ship AI</button>
+                    <button class="pill-btn" data-persona="aviator">Aviator</button>
+                    <button class="pill-btn" data-persona="tones_only">Tones Only</button>
+                  </div>
+                </div>
+
+                <div class="field-col grow">
+                  <label for="cp-voice-select">SYSTEM VOICE <span id="voice-count-hint" class="dim-note"></span></label>
+                  <select id="cp-voice-select" class="clean-select"></select>
+                </div>
+
+                <div class="field-col">
+                  <label>MISSION PRESET</label>
+                  <div class="pill-group" id="cp-profile-group">
+                    <button class="pill-btn" data-profile="standard">Standard</button>
+                    <button class="pill-btn" data-profile="combat">Combat</button>
+                    <button class="pill-btn" data-profile="hauling">Hauling</button>
+                    <button class="pill-btn" data-profile="low_fly">Low-Fly</button>
+                    <button class="pill-btn" data-profile="quiet">Quiet</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="tuning-row">
+                <div class="slider-col">
+                  <div class="slider-top"><label for="cp-volume">Volume</label><span id="cp-volume-val">85%</span></div>
+                  <input id="cp-volume" type="range" min="0" max="1" step="0.05" value="0.85" />
+                </div>
+                <div class="slider-col">
+                  <div class="slider-top"><label for="cp-rate">Speech Speed</label><span id="cp-rate-val">1.08×</span></div>
+                  <input id="cp-rate" type="range" min="0.75" max="1.45" step="0.02" value="1.08" />
+                </div>
+                <div class="slider-col">
+                  <div class="slider-top"><label for="cp-pitch">Pitch</label><span id="cp-pitch-val">0.96</span></div>
+                  <input id="cp-pitch" type="range" min="0.65" max="1.35" step="0.02" value="0.96" />
+                </div>
+                <label class="inline-switch"><input id="chk-use-tones" type="checkbox" /><span>Cockpit Tones</span></label>
+                <label class="inline-switch"><input id="chk-use-speech" type="checkbox" /><span>Voice Speech</span></label>
+              </div>
+
+              <div class="threshold-strip">
+                <div class="mini-num"><label for="cp-overg">Over-G (G)</label><input id="cp-overg" type="number" min="3" max="12" step="0.5" class="clean-input" /></div>
+                <div class="mini-num"><label for="cp-gear-agl">Gear Warn (m AGL)</label><input id="cp-gear-agl" type="number" min="30" max="500" step="10" class="clean-input" /></div>
+                <div class="mini-num"><label for="cp-qt-eta">QT Pre-Exit (sec)</label><input id="cp-qt-eta" type="number" min="3" max="60" step="1" class="clean-input" /></div>
+              </div>
+            </div>
+
+            <!-- Granular Per-Message Toggle Matrix -->
+            <div class="studio-block">
+              <div class="section-bar">
+                <span class="section-label">Individual Voice Callouts (Toggle &amp; Audition Each Message)</span>
+                <div class="inline-actions">
+                  <button id="btn-msgs-all" class="ghost-btn">Enable All</button>
+                  <button id="btn-msgs-none" class="ghost-btn">Disable All</button>
+                </div>
+              </div>
+              <div id="message-matrix" class="message-matrix"></div>
+            </div>
+          </div>
+
+          <!-- Right: Live Callout Transcript Rail -->
+          <aside class="transcript-rail">
+            <div class="rail-head">
+              <span class="rail-title">Live Callout Feed</span>
+              <span id="cp-shard-name" class="section-hint">—</span>
+            </div>
+            <div id="copilot-feed" class="transcript-feed"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- SETUP & LEGAL VIEW (CLEAN OPEN SETTINGS SHEET) -->
+      <section id="view-setup" class="view">
+        <div class="settings-sheet">
+          <div class="settings-section">
+            <div class="settings-head">
+              <h2>Telemetry Source</h2>
+              <span id="setup-conn-status" class="section-hint">—</span>
+            </div>
+            <div class="pill-group" id="mode-switch-group">
+              <button class="pill-btn" data-mode="simulator">Flight Simulator (20 Hz Offline)</button>
+              <button class="pill-btn" data-mode="live">Star Citizen Live gRPC</button>
+            </div>
+            <p id="setup-conn-detail" class="soft-copy"></p>
+
+            <div class="sub-block">
+              <div class="eyebrow">SIMULATOR SCENARIOS</div>
+              <div id="scenario-cards" class="scenario-row"></div>
+            </div>
+
+            <div class="sub-block">
+              <div class="eyebrow">LOCAL STAR CITIZEN gRPC ENDPOINT</div>
+              <div class="live-grid">
+                <div class="field-col"><label for="inp-grpc-host">Host</label><input id="inp-grpc-host" type="text" class="clean-input" value="127.0.0.1" /></div>
+                <div class="field-col"><label for="inp-grpc-port">Port</label><input id="inp-grpc-port" type="number" class="clean-input" value="2942" /></div>
+                <div class="field-col wide"><label for="inp-passphrase">Comms Passphrase (stored locally only)</label><input id="inp-passphrase" type="password" class="clean-input" placeholder="Copy from Star Citizen → Settings → Comms" autocomplete="off" /></div>
+              </div>
+              <div class="inline-actions" style="margin-top:12px;">
+                <button id="btn-save-live" class="accent-btn">Save &amp; Connect Live</button>
+                <span id="passphrase-hint" class="soft-copy"></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="settings-section">
+            <div class="settings-head">
+              <h2>Starmap Catalog &amp; Local Privacy</h2>
+              <span id="setup-catalog-count" class="section-hint">—</span>
+            </div>
+            <p class="soft-copy">
+              Static 3D coordinates are cached from <code>api.star-citizen.wiki</code>. Your flight sessions, jumps, and Comms passphrase stay exclusively on your machine inside <code>user_data/</code>.
+            </p>
+            <div class="inline-actions" style="margin-top:10px;">
+              <button id="btn-refresh-catalog" class="ghost-btn">Refresh Starmap Catalog</button>
+              <a href="/api/data/export" class="ghost-btn" download="startrail-export.json">Export Logbook JSON</a>
+              <button id="btn-clear-data" class="danger-ghost-btn">Wipe Local Logbook</button>
+            </div>
+            <p id="setup-action-msg" class="soft-copy" style="margin-top:8px;"></p>
+          </div>
+
+          <div class="settings-section">
+            <div class="settings-head">
+              <h2>Notices &amp; Licence</h2>
+              <span class="section-hint">RSI Developer Terms</span>
+            </div>
+            <div class="legal-copy">
+              <p><strong>Unofficial Project Disclaimer:</strong> This project is unofficial and independent. It is neither endorsed nor supported by Roberts Space Industries or Cloud Imperium Games.</p>
+              <p><strong>Read-Only Compliance:</strong> StarTrail connects strictly read-only to <code>sc.game.telemetry.v1</code>. Telemetry never triggers gameplay actions automatically. No Cloud Imperium Games artwork, logos, or proprietary fonts are included.</p>
+              <p><strong>Licences:</strong> Original StarTrail code is MIT licensed for free, non-commercial Star Citizen use. Unchanged CIG <code>api.proto</code> and <code>types.proto</code> definitions remain licensed directly from RSI under <code>LICENSES/LicenseRef-StarCitizen-Developer-Terms.txt</code>.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- WHISPER-QUIET FOOTER -->
+    <footer class="quiet-footer">
+      <span>StarTrail v0.1.0 · Unofficial &amp; independent — neither endorsed nor supported by Roberts Space Industries or Cloud Imperium Games.</span>
+      <span>Local-only telemetry · Read-only advisory</span>
+    </footer>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

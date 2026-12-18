@@ -1,0 +1,221 @@
+"""Automated verification tests for StarTrail."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from startrail.catalog import StarmapCatalog
+from startrail.config import CoPilotConfig
+from startrail.copilot import CoPilotEngine
+from startrail.models import proto_to_frame
+from startrail.proto import api_pb2, types_pb2
+from startrail.simulator import _build_gpws_lowfly_frame, _build_pyro_sortie_frame, _build_stanton_cargo_frame
+from startrail.storage import FlightRecorder
+
+
+def test_proto_to_frame_conversion() -> None:
+    resp = api_pb2.TelemetryStreamResponse(
+        header=types_pb2.FrameHeader(sequence=42, game_time_unix_ms=1700000000000),
+        actor=types_pb2.ActorFrame(
+            state=types_pb2.ActorState(
+                player_name="TestPilot",
+                locomotion=types_pb2.ACTOR_LOCOMOTION_STATE_SEATED,
+                uec_balance=500_000,
+                crime_stat=1,
+                location=types_pb2.ActorLocation(
+                    hierarchy=[
+                        types_pb2.LocationName(id="stanton", display_name="Stanton"),
+                        types_pb2.LocationName(id="hurston", display_name="Hurston"),
+                        types_pb2.LocationName(id="lorville", display_name="Lorville"),
+                    ],
+                    jurisdiction=types_pb2.LocationName(id="hd", display_name="Hurston Dynamics"),
+                    armistice_zone=True,
+                ),
+            ),
+            environment=types_pb2.ActorEnvironment(
+                external_temperature=-62.5,
+                ambient_radiation_rate=0.45,
+                breathable_atmosphere=False,
+            ),
+        ),
+        vehicle=types_pb2.VehicleFrame(
+            state=types_pb2.VehicleState(
+                name="Drake Cutlass Black",
+                class_name="DRAK_Cutlass_Black",
+                health=0.91,
+                flight=types_pb2.VehicleFlight(
+                    state=types_pb2.VehicleFlightState(
+                        is_landed=False,
+                        gear=types_pb2.VEHICLE_COMPONENT_DEPLOYMENT_STATE_RETRACTED,
+                    ),
+                    instruments=types_pb2.VehicleFlightInstruments(
+                        speed=120.5,
+                        hydrogen_fuel=0.82,
+                        quantum_fuel=0.65,
+                        radar_altitude=140.0,
+                        vertical_speed_indicator=-18.0,
+                        heading=215.0,
+                    ),
+                ),
+                shields=types_pb2.VehicleShields(level=0.75, faces=[0.2, 0.9, 0.95, 0.95]),
+                quantum_travel=types_pb2.VehicleQuantumTravel(
+                    state=types_pb2.QUANTUM_TRAVEL_STATE_TRAVELING,
+                    destination=types_pb2.LocationName(id="daymar", display_name="Daymar"),
+                    eta_seconds=9.0,
+                    remaining_distance_m=15_000_000_000.0,
+                ),
+            )
+        ),
+    )
+
+    frame = proto_to_frame(resp, source="live")
+    assert frame["sequence"] == 42
+    assert frame["actor"]["player_name"] == "TestPilot"
+    assert frame["actor"]["uec_balance"] == 500_000
+    assert frame["actor"]["location"]["armistice_zone"] is True
+    assert frame["actor"]["environment"]["breathable"] is False
+    assert frame["vehicle"]["name"] == "Drake Cutlass Black"
+    assert frame["vehicle"]["radar_altitude"] == 140.0
+    assert frame["vehicle"]["shields"]["faces"][0] == 0.2
+    assert frame["vehicle"]["quantum"]["destination"]["display_name"] == "Daymar"
+
+
+def test_starmap_catalog_matching() -> None:
+    catalog = StarmapCatalog()
+    assert len(catalog.locations) > 500
+    assert "stanton" in catalog.systems
+    assert "pyro" in catalog.systems
+
+    lorville = catalog.match_hierarchy(
+        [
+            {"id": "stanton", "display_name": "Stanton"},
+            {"id": "hurston", "display_name": "Hurston"},
+            {"id": "lorville", "display_name": "Lorville"},
+        ]
+    )
+    assert lorville is not None
+    assert lorville["name"] == "Lorville"
+    assert lorville["system"] == "stanton"
+
+    seraphim = catalog.match_name("Seraphim Station", system_hint="stanton")
+    assert seraphim is not None
+    assert seraphim["name"] == "Seraphim Station"
+
+    adir = catalog.match_name("Adir", system_hint="pyro")
+    assert adir is not None
+    assert adir["system"] == "pyro"
+
+
+def test_copilot_gpws_and_hazard_alerts() -> None:
+    catalog = StarmapCatalog()
+    engine = CoPilotEngine(CoPilotConfig())
+
+    # Run through the microTech GPWS stress scenario and collect fired alerts
+    fired_badges: set[str] = set()
+    for step in range(42 * 5):
+        t = step * 0.2
+        frame = _build_gpws_lowfly_frame(t, step + 1, catalog)
+        for a in engine.evaluate(frame):
+            fired_badges.add(a["badge"])
+
+    assert "PULL UP" in fired_badges
+    assert "TOO LOW GEAR" in fired_badges
+    assert any(b.startswith("OVER-G") for b in fired_badges)
+    assert "TOUCHDOWN" in fired_badges
+
+    # Run through Pyro sortie for missiles, quadrant shield, and toxic atmosphere
+    engine.reset_state()
+    pyro_badges: set[str] = set()
+    for step in range(60 * 5):
+        t = step * 0.2
+        frame = _build_pyro_sortie_frame(t, step + 1, catalog)
+        for a in engine.evaluate(frame):
+            pyro_badges.add(a["badge"])
+
+    assert "MISSILE" in pyro_badges
+    assert "ATMO HAZARD" in pyro_badges
+    assert any("FRONT SHIELD" in b for b in pyro_badges)
+
+    # Verify per-message configurability & every descent altitude callout (100, 50, 30, 20, 10)
+    cfg = CoPilotConfig()
+    cfg.messages["alt_50"] = False  # explicitly disable 50m AGL
+    alt_engine = CoPilotEngine(cfg)
+    alt_badges: set[str] = set()
+    for step in range(38 * 5, 68 * 5):
+        frame = _build_stanton_cargo_frame(step * 0.2, step + 1, catalog)
+        for a in alt_engine.evaluate(frame):
+            alt_badges.add(a["badge"])
+
+    assert "100M AGL" in alt_badges
+    assert "50M AGL" not in alt_badges  # respected per-message disable!
+    assert "30M AGL" in alt_badges
+    assert "20M AGL" in alt_badges
+    assert "10M AGL" in alt_badges
+    assert "TOUCHDOWN" in alt_badges
+
+
+def test_flight_recorder_sqlite_persistence(tmp_path: Path) -> None:
+    catalog = StarmapCatalog()
+    recorder = FlightRecorder(catalog, db_path=tmp_path / "test.db")
+
+    # Simulate a complete Stanton cargo run (75 seconds at 5 Hz steps)
+    base_ms = 1_750_000_000_000
+    for i in range(75 * 5):
+        frame = _build_stanton_cargo_frame(i * 0.2, i + 1, catalog)
+        frame["timestamp_ms"] = base_ms + i * 200
+        recorder.ingest(frame)
+
+    sessions = recorder.list_sessions()
+    assert len(sessions) == 1
+    s = sessions[0]
+    assert s["primary_ship"] == "Drake Cutlass Black"
+    assert s["jumps_count"] >= 1
+    assert s["qt_distance_m"] > 1e9
+    assert s["landings"] >= 1
+    assert s["uec_delta"] == 45_000
+
+    overlay = recorder.get_map_overlay_data()
+    assert len(overlay["visited"]) >= 2
+    assert len(overlay["arcs"]) >= 1
+
+    passport = recorder.get_passport()
+    assert passport["overall"]["visited"] >= 2
+
+    recorder.clear_all_data()
+    assert recorder.list_sessions() == []
+    recorder.close()
+
+
+def test_fastapi_endpoints() -> None:
+    from startrail.server import app
+
+    with TestClient(app) as client:
+        r = client.get("/api/health")
+        assert r.status_code == 200
+        assert r.json()["name"] == "StarTrail"
+        assert r.json()["catalog_count"] > 500
+
+        r_map = client.get("/api/starmap?system=stanton")
+        assert r_map.status_code == 200
+        assert len(r_map.json()["locations"]) > 100
+
+        r_cfg = client.get("/api/config")
+        assert r_cfg.status_code == 200
+        assert "copilot" in r_cfg.json()["config"]
+
+        r_test = client.post("/api/copilot/test/pull_up")
+        assert r_test.status_code == 200
+        assert r_test.json()["alert"]["key"] == "pull_up"
+
+        r_msg = client.post("/api/copilot", json={"messages": {"alt_50": False}, "voice_persona": "ship_ai"})
+        assert r_msg.status_code == 200
+        assert r_msg.json()["copilot"]["messages"]["alt_50"] is False
+        assert r_msg.json()["copilot"]["voice_persona"] == "ship_ai"
+        # Restore defaults after test
+        client.post("/api/copilot", json={"profile": "standard", "voice_persona": "betty"})
+
+        r_idx = client.get("/")
+        assert r_idx.status_code == 200
+        assert "StarTrail" in r_idx.text

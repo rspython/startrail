@@ -1,0 +1,395 @@
+/**
+ * StarTrail GPWS & Aviation Voice Co-Pilot Audio Engine.
+ *
+ * Designed specifically for zero dropped altitude callouts (500, 200, 100, 50, 30, 20, 10):
+ * - Independent Web Audio synthesizer for instant (<5ms) aviation tones.
+ * - Watchdog-protected Web Speech queue that never deadlocks on missed onend events.
+ * - Safe 40ms post-cancel delay (works around Chrome/Safari speechSynthesis cancel bug).
+ * - Automatic live OS voice discovery + persona presets (Betty, Ship AI, Aviator, Tones Only).
+ */
+
+export const VOICE_PERSONAS = {
+  betty: {
+    label: "Betty (Aviation)",
+    rate: 1.12,
+    pitch: 0.96,
+    use_speech: true,
+    use_tones: true,
+    prefer: ["Samantha", "Victoria", "Karen", "Microsoft Zira", "Microsoft Aria", "Google US English"],
+  },
+  ship_ai: {
+    label: "Ship AI (Calm)",
+    rate: 0.98,
+    pitch: 0.86,
+    use_speech: true,
+    use_tones: true,
+    prefer: ["Serena", "Moira", "Tessa", "Microsoft Sonia", "Google UK English Female", "Samantha"],
+  },
+  aviator: {
+    label: "Aviator (Male)",
+    rate: 1.08,
+    pitch: 0.92,
+    use_speech: true,
+    use_tones: true,
+    prefer: ["Daniel", "Alex", "Oliver", "Microsoft David", "Microsoft Guy", "Google UK English Male"],
+  },
+  tones_only: {
+    label: "Tones Only (No Voice)",
+    rate: 1.08,
+    pitch: 0.96,
+    use_speech: false,
+    use_tones: true,
+    prefer: [],
+  },
+};
+
+export class CoPilotAudio {
+  constructor() {
+    this.ctx = null;
+    this.armed = false;
+    this.config = {
+      enabled: true,
+      voice_persona: "betty",
+      volume: 0.85,
+      voice_rate: 1.08,
+      voice_pitch: 0.96,
+      voice_name: "",
+      use_tones: true,
+      use_speech: true,
+    };
+    this.voices = [];
+    this.onVoicesCallbacks = [];
+    this.currentPriority = 0;
+    this.currentCategory = null;
+    this.queue = [];
+    this.speaking = false;
+    this._watchdog = null;
+    this._speakDelayTimer = null;
+    this._demoTimers = [];
+
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      this._loadVoices();
+      window.speechSynthesis.onvoiceschanged = () => this._loadVoices();
+      // Safari/Chrome sometimes populate voices asynchronously without firing onvoiceschanged
+      setTimeout(() => this._loadVoices(), 400);
+      setTimeout(() => this._loadVoices(), 1400);
+    }
+  }
+
+  onVoicesChanged(cb) {
+    this.onVoicesCallbacks.push(cb);
+    if (this.voices.length) cb(this.voices);
+  }
+
+  _loadVoices() {
+    if (!("speechSynthesis" in window)) return;
+    const raw = window.speechSynthesis.getVoices() || [];
+    if (!raw.length) return;
+    const sorted = [...raw].sort((a, b) => {
+      const aEn = a.lang.toLowerCase().startsWith("en") ? 0 : 1;
+      const bEn = b.lang.toLowerCase().startsWith("en") ? 0 : 1;
+      return aEn - bEn || a.name.localeCompare(b.name);
+    });
+    const changed = sorted.length !== this.voices.length;
+    this.voices = sorted;
+    if (changed) {
+      this.onVoicesCallbacks.forEach((cb) => cb(this.voices));
+    }
+  }
+
+  getVoices() {
+    this._loadVoices();
+    return this.voices;
+  }
+
+  _pickVoice() {
+    if (!this.voices.length) this._loadVoices();
+    if (this.config.voice_name) {
+      const exact = this.voices.find((v) => v.name === this.config.voice_name);
+      if (exact) return exact;
+    }
+    const persona = VOICE_PERSONAS[this.config.voice_persona] || VOICE_PERSONAS.betty;
+    for (const p of persona.prefer) {
+      const hit = this.voices.find((v) => v.name.includes(p));
+      if (hit) return hit;
+    }
+    return this.voices.find((v) => v.lang.toLowerCase().startsWith("en")) || this.voices[0] || null;
+  }
+
+  updateConfig(cfg) {
+    this.config = { ...this.config, ...cfg };
+  }
+
+  arm(enable = true) {
+    this.armed = enable;
+    if (enable) {
+      this._ensureContext();
+      this.playTone("info_pip");
+    } else {
+      this.stopAll();
+    }
+    return this.armed;
+  }
+
+  stopAll() {
+    this._demoTimers.forEach((t) => clearTimeout(t));
+    this._demoTimers = [];
+    clearTimeout(this._watchdog);
+    clearTimeout(this._speakDelayTimer);
+    this.queue = [];
+    this.speaking = false;
+    this.currentPriority = 0;
+    this.currentCategory = null;
+    if ("speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+  }
+
+  _ensureContext() {
+    if (!this.ctx) {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (AudioCtx) this.ctx = new AudioCtx();
+    }
+    if (this.ctx && this.ctx.state === "suspended") {
+      this.ctx.resume();
+    }
+  }
+
+  /** Run a live 500 -> 200 -> 100 -> 50 -> 30 -> 20 -> 10 -> Touchdown audition sequence. */
+  runDescentCheck(onAlert) {
+    if (!this.armed) this.arm(true);
+    this.stopAll();
+    const steps = [
+      { ms: 0, key: "alt_500", text: "Five hundred.", badge: "500M AGL", tone: "gpws_tick" },
+      { ms: 1200, key: "alt_200", text: "Two hundred.", badge: "200M AGL", tone: "gpws_tick" },
+      { ms: 2400, key: "alt_100", text: "One hundred.", badge: "100M AGL", tone: "gpws_tick" },
+      { ms: 3500, key: "alt_50", text: "Fifty.", badge: "50M AGL", tone: "gpws_tick" },
+      { ms: 4450, key: "alt_30", text: "Thirty.", badge: "30M AGL", tone: "gpws_tick" },
+      { ms: 5400, key: "alt_20", text: "Twenty.", badge: "20M AGL", tone: "gpws_tick" },
+      { ms: 6350, key: "alt_10", text: "Ten.", badge: "10M AGL", tone: "gpws_tick" },
+      { ms: 7300, key: "touchdown", text: "Touchdown.", badge: "TOUCHDOWN", tone: "info_pip" },
+    ];
+    for (const s of steps) {
+      const id = setTimeout(() => {
+        const alert = {
+          id: s.key,
+          key: s.key,
+          category: "gpws_alt",
+          severity: "info",
+          priority: 2,
+          tone: s.tone,
+          text: s.text,
+          badge: s.badge,
+          ts_ms: Date.now(),
+        };
+        this.dispatch(alert);
+        if (onAlert) onAlert(alert);
+      }, s.ms);
+      this._demoTimers.push(id);
+    }
+  }
+
+  /** Dispatch a prioritized GPWS / Co-Pilot alert cleanly without dropping altitude calls. */
+  dispatch(alert) {
+    if (!this.armed || !this.config.enabled) return;
+    this._ensureContext();
+
+    const prio = alert.priority || 1;
+    const isAlt = alert.category === "gpws_alt";
+
+    // Always play the synthesized cockpit tone immediately (independent of speech queue)
+    if (this.config.use_tones && alert.tone) {
+      this.playTone(alert.tone);
+    }
+
+    if (!this.config.use_speech || !alert.text || !("speechSynthesis" in window)) {
+      return;
+    }
+
+    // If a fresher altitude callout arrives, replace any older queued altitude callout
+    // so we always speak the CURRENT height without backing up or dropping.
+    if (isAlt) {
+      this.queue = this.queue.filter((q) => q.category !== "gpws_alt");
+    }
+
+    // Only interrupt active speech when incoming alert is strictly higher priority
+    // (or a fresher altitude callout interrupting an older altitude callout)
+    const shouldInterrupt =
+      this.speaking &&
+      (prio > this.currentPriority || (isAlt && this.currentCategory === "gpws_alt"));
+
+    if (shouldInterrupt) {
+      clearTimeout(this._watchdog);
+      clearTimeout(this._speakDelayTimer);
+      window.speechSynthesis.cancel();
+      this.speaking = false;
+      this.currentPriority = 0;
+      this.currentCategory = null;
+      // Keep non-stale items; only discard lower-priority items if critical (priority 4)
+      if (prio >= 4) {
+        this.queue = this.queue.filter((q) => (q.priority || 1) >= 3);
+      }
+      this.queue.unshift(alert);
+      // Small 45ms delay prevents Chrome/Safari cancel()->speak() silent-drop bug
+      this._speakDelayTimer = setTimeout(() => this._drainSpeech(), 45);
+      return;
+    }
+
+    if (!this.queue.some((q) => q.text === alert.text)) {
+      this.queue.push(alert);
+      this.queue.sort((a, b) => (b.priority || 1) - (a.priority || 1));
+    }
+    this._drainSpeech();
+  }
+
+  _drainSpeech() {
+    if (this.speaking || !this.queue.length) return;
+    const next = this.queue.shift();
+    if (!next) return;
+
+    const utter = new SpeechSynthesisUtterance(next.text);
+    const voice = this._pickVoice();
+    if (voice) utter.voice = voice;
+
+    const baseRate = Number(this.config.voice_rate || 1.08);
+    // Slightly brisker cadence for numeric GPWS heights so rapid approaches never lag
+    utter.rate = next.category === "gpws_alt" ? Math.min(1.45, baseRate * 1.08) : baseRate;
+    utter.pitch = Number(this.config.voice_pitch || 0.96);
+    utter.volume = Math.min(1.0, Math.max(0.0, this.config.volume ?? 0.85));
+
+    this.speaking = true;
+    this.currentPriority = next.priority || 1;
+    this.currentCategory = next.category || null;
+
+    let finished = false;
+    const done = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(this._watchdog);
+      this.speaking = false;
+      this.currentPriority = 0;
+      this.currentCategory = null;
+      if (this.queue.length) {
+        this._speakDelayTimer = setTimeout(() => this._drainSpeech(), 35);
+      }
+    };
+
+    utter.onend = done;
+    utter.onerror = done;
+
+    // Watchdog guarantees we can never deadlock if browser fails to emit onend
+    const maxMs = Math.max(1600, next.text.length * 85 + 700);
+    this._watchdog = setTimeout(done, maxMs);
+
+    window.speechSynthesis.speak(utter);
+  }
+
+  /** Synthesize authentic aviation cockpit tones via Web Audio API. */
+  playTone(kind) {
+    this._ensureContext();
+    if (!this.ctx) return;
+    const now = this.ctx.currentTime;
+    const vol = (this.config.volume ?? 0.85) * 0.28;
+
+    const makeGain = (peak, start, dur) => {
+      const g = this.ctx.createGain();
+      g.gain.setValueAtTime(0.0001, start);
+      g.gain.linearRampToValueAtTime(peak, start + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0001, start + dur);
+      g.connect(this.ctx.destination);
+      return g;
+    };
+
+    if (kind === "whoop_pullup") {
+      for (let i = 0; i < 2; i++) {
+        const t = now + i * 0.22;
+        const osc = this.ctx.createOscillator();
+        osc.type = "sawtooth";
+        osc.frequency.setValueAtTime(420, t);
+        osc.frequency.exponentialRampToValueAtTime(1180, t + 0.17);
+        const filter = this.ctx.createBiquadFilter();
+        filter.type = "bandpass";
+        filter.frequency.value = 950;
+        filter.Q.value = 2.0;
+        const g = makeGain(vol * 1.1, t, 0.19);
+        osc.connect(filter);
+        filter.connect(g);
+        osc.start(t);
+        osc.stop(t + 0.2);
+      }
+      return;
+    }
+
+    if (kind === "missile") {
+      for (let i = 0; i < 4; i++) {
+        const t = now + i * 0.095;
+        const osc = this.ctx.createOscillator();
+        osc.type = "square";
+        osc.frequency.setValueAtTime(i % 2 === 0 ? 1480 : 1120, t);
+        const g = makeGain(vol * 0.8, t, 0.075);
+        osc.connect(g);
+        osc.start(t);
+        osc.stop(t + 0.08);
+      }
+      return;
+    }
+
+    if (kind === "sink_rate" || kind === "master_warning") {
+      [960, 720].forEach((f, i) => {
+        const t = now + i * 0.13;
+        const osc = this.ctx.createOscillator();
+        osc.type = "triangle";
+        osc.frequency.setValueAtTime(f, t);
+        const g = makeGain(vol, t, 0.13);
+        osc.connect(g);
+        osc.start(t);
+        osc.stop(t + 0.14);
+      });
+      return;
+    }
+
+    if (kind === "master_caution") {
+      const osc = this.ctx.createOscillator();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(840, now);
+      const g = makeGain(vol * 0.85, now, 0.17);
+      osc.connect(g);
+      osc.start(now);
+      osc.stop(now + 0.18);
+      return;
+    }
+
+    if (kind === "qt_chime") {
+      [587.3, 880].forEach((f, i) => {
+        const t = now + i * 0.12;
+        const osc = this.ctx.createOscillator();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(f, t);
+        const g = makeGain(vol * 0.8, t, 0.28);
+        osc.connect(g);
+        osc.start(t);
+        osc.stop(t + 0.3);
+      });
+      return;
+    }
+
+    if (kind === "gpws_tick") {
+      const osc = this.ctx.createOscillator();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(1240, now);
+      const g = makeGain(vol * 0.4, now, 0.055);
+      osc.connect(g);
+      osc.start(now);
+      osc.stop(now + 0.06);
+      return;
+    }
+
+    const osc = this.ctx.createOscillator();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(740, now);
+    const g = makeGain(vol * 0.45, now, 0.08);
+    osc.connect(g);
+    osc.start(now);
+    osc.stop(now + 0.09);
+  }
+}

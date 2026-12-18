@@ -1,0 +1,26 @@
+StarTrail — Third-Party & Cloud Imperium Games Notices
+
+This project is unofficial and independent. It is neither endorsed nor supported
+by Roberts Space Industries or Cloud Imperium Games.
+
+1. Cloud Imperium Games Telemetry Protocol Definitions
+   This product includes Protocol Buffer definitions developed by Cloud Imperium Games,
+   sourced from https://github.com/cig-oss/sc-stardeck-plugin:
+   - proto/sc/game/telemetry/v1/api.proto   (unchanged from cig-oss/sc-stardeck-plugin)
+   - proto/sc/game/telemetry/v1/types.proto (unchanged from cig-oss/sc-stardeck-plugin)
+   - startrail/proto/sc/game/telemetry/v1/* (generated Python gRPC bindings compiled
+     directly from the unchanged .proto definitions above via grpcio-tools)
+
+   These materials are governed by the Star Citizen Developer Terms and Licence included
+   in LICENSES/LicenseRef-StarCitizen-Developer-Terms.txt. Use is permitted strictly for
+   free, non-commercial Star Citizen projects.
+
+2. Artwork, Branding & Trademarks
+   Star Citizen, Roberts Space Industries, Cloud Imperium, and StarDeck are trademarks
+   of Cloud Imperium Games. StarTrail uses only its own original name, CSS styling, and
+   original geometric SVG icons. No Cloud Imperium Games artwork, UI icons, ship
+   manufacturer logos, or proprietary fonts are included in this repository.
+
+3. Community Starmap Coordinate Data
+   Static celestial coordinates cached in data/starmap_catalog.json are retrieved from
+   the community Star Citizen Wiki API (https://api.star-citizen.wiki/api/locations/positions).

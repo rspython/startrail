@@ -1,0 +1,769 @@
+"""Local SQLite flight data recorder for StarTrail.
+
+Stores all flight telemetry strictly on the local device inside user_data/startrail.db
+(compliant with RSI Developer Terms Section 5 — local-only telemetry storage with user
+export and deletion controls).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import time
+from pathlib import Path
+from typing import Any
+
+from startrail.catalog import StarmapCatalog
+from startrail.config import DB_PATH, USER_DATA_DIR
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    started_at_ms INTEGER NOT NULL,
+    ended_at_ms INTEGER NOT NULL,
+    source TEXT NOT NULL DEFAULT 'live',
+    player_name TEXT DEFAULT '',
+    primary_ship TEXT DEFAULT '',
+    shard_name TEXT DEFAULT '',
+    start_uec INTEGER,
+    end_uec INTEGER,
+    qt_distance_m REAL DEFAULT 0.0,
+    sublight_distance_m REAL DEFAULT 0.0,
+    landings INTEGER DEFAULT 0,
+    peak_g REAL DEFAULT 0.0,
+    max_speed REAL DEFAULT 0.0,
+    deaths INTEGER DEFAULT 0,
+    jumps_count INTEGER DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS location_visits (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    entered_at_ms INTEGER NOT NULL,
+    left_at_ms INTEGER,
+    location_uuid TEXT,
+    location_name TEXT NOT NULL,
+    system_name TEXT DEFAULT '',
+    hierarchy_json TEXT NOT NULL,
+    jurisdiction TEXT,
+    armistice INTEGER DEFAULT 0,
+    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS quantum_jumps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    started_at_ms INTEGER NOT NULL,
+    ended_at_ms INTEGER NOT NULL,
+    origin_uuid TEXT,
+    origin_name TEXT NOT NULL,
+    dest_uuid TEXT,
+    dest_name TEXT NOT NULL,
+    system_name TEXT DEFAULT '',
+    distance_m REAL DEFAULT 0.0,
+    duration_s REAL DEFAULT 0.0,
+    ship_name TEXT DEFAULT '',
+    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS flight_samples (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    location_name TEXT DEFAULT '',
+    ship_name TEXT DEFAULT '',
+    speed REAL DEFAULT 0.0,
+    altitude REAL,
+    radar_altitude REAL,
+    vsi REAL DEFAULT 0.0,
+    heading REAL DEFAULT 0.0,
+    g_force REAL DEFAULT 0.0,
+    shields REAL,
+    health REAL,
+    dx_m REAL DEFAULT 0.0,
+    dy_m REAL DEFAULT 0.0,
+    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS timeline_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id INTEGER NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'info',
+    title TEXT NOT NULL,
+    detail TEXT DEFAULT '',
+    location_name TEXT DEFAULT '',
+    FOREIGN KEY(session_id) REFERENCES sessions(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_visits_uuid ON location_visits(location_uuid);
+CREATE INDEX IF NOT EXISTS idx_jumps_session ON quantum_jumps(session_id);
+CREATE INDEX IF NOT EXISTS idx_samples_session ON flight_samples(session_id);
+CREATE INDEX IF NOT EXISTS idx_events_session ON timeline_events(session_id);
+"""
+
+
+class FlightRecorder:
+    """Ingests 20 Hz telemetry frames and persists structured flight logs to SQLite."""
+
+    def __init__(self, catalog: StarmapCatalog, db_path: Path = DB_PATH) -> None:
+        self.catalog = catalog
+        self.db_path = db_path
+        USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON;")
+        self.conn.executescript(SCHEMA_SQL)
+        self.conn.commit()
+
+        # Live runtime state
+        self.active_session_id: int | None = None
+        self._last_source: str | None = None
+        self._last_frame_ms: int = 0
+        self._last_sample_ms: int = 0
+        self._last_flush_ms: int = 0
+
+        # Location debouncing
+        self._current_loc_key: str | None = None
+        self._current_visit_id: int | None = None
+        self._current_loc_node: dict[str, Any] | None = None
+        self._current_loc_name: str = ""
+        self._pending_loc_key: str | None = None
+        self._pending_loc_count: int = 0
+
+        # Quantum jump tracking
+        self._qt_active: bool = False
+        self._qt_started_ms: int = 0
+        self._qt_origin_uuid: str | None = None
+        self._qt_origin_name: str = ""
+        self._qt_dest_uuid: str | None = None
+        self._qt_dest_name: str = ""
+        self._qt_system: str = ""
+        self._qt_start_dist_m: float = 0.0
+        self._qt_last_rem_m: float = 0.0
+        self._qt_ship: str = ""
+
+        # Flight & dead-reckoning state
+        self._was_landed: bool | None = None
+        self._last_uec: int | None = None
+        self._last_crime_stat: int = 0
+        self._dr_x: float = 0.0
+        self._dr_y: float = 0.0
+
+        # Accumulated session deltas flushed periodically
+        self._pending_sublight_m: float = 0.0
+        self._pending_peak_g: float = 0.0
+        self._pending_max_speed: float = 0.0
+
+    def close(self) -> None:
+        self.conn.commit()
+        self.conn.close()
+
+    def _ensure_session(self, frame: dict[str, Any]) -> int:
+        source = frame.get("source", "live")
+        now_ms = frame["timestamp_ms"]
+        if (
+            self.active_session_id is not None
+            and self._last_source == source
+            and (now_ms - self._last_frame_ms) < 120_000
+        ):
+            return self.active_session_id
+
+        actor = frame.get("actor") or {}
+        vehicle = frame.get("vehicle") or {}
+        game = frame.get("game") or {}
+        debug = game.get("debug") or {}
+        cur = self.conn.execute(
+            """
+            INSERT INTO sessions (
+                started_at_ms, ended_at_ms, source, player_name, primary_ship,
+                shard_name, start_uec, end_uec
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                now_ms,
+                now_ms,
+                source,
+                actor.get("player_name", ""),
+                vehicle.get("name", ""),
+                debug.get("shard_name", "") or "",
+                actor.get("uec_balance"),
+                actor.get("uec_balance"),
+            ),
+        )
+        self.conn.commit()
+        self.active_session_id = int(cur.lastrowid)
+        self._last_source = source
+        self._current_loc_key = None
+        self._current_visit_id = None
+        self._qt_active = False
+        self._was_landed = None
+        self._last_uec = actor.get("uec_balance")
+        self._dr_x = 0.0
+        self._dr_y = 0.0
+        self._pending_sublight_m = 0.0
+        self._pending_peak_g = 0.0
+        self._pending_max_speed = 0.0
+        return self.active_session_id
+
+    def start_new_session(self) -> None:
+        self.active_session_id = None
+
+    def record_event(
+        self,
+        kind: str,
+        title: str,
+        detail: str = "",
+        severity: str = "info",
+        ts_ms: int | None = None,
+    ) -> None:
+        if self.active_session_id is None:
+            return
+        self.conn.execute(
+            """
+            INSERT INTO timeline_events (session_id, ts_ms, kind, severity, title, detail, location_name)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                self.active_session_id,
+                ts_ms or int(time.time() * 1000),
+                kind,
+                severity,
+                title,
+                detail,
+                self._current_loc_name,
+            ),
+        )
+
+    def ingest(self, frame: dict[str, Any]) -> dict[str, Any]:
+        """Process one 20 Hz frame and return live enriched map metadata."""
+        now_ms = frame["timestamp_ms"]
+        dt_s = max(0.0, min(1.0, (now_ms - self._last_frame_ms) / 1000.0)) if self._last_frame_ms else 0.05
+        sid = self._ensure_session(frame)
+        self._last_frame_ms = now_ms
+
+        actor = frame.get("actor") or {}
+        vehicle = frame.get("vehicle") or {}
+        qt = vehicle.get("quantum") or {}
+
+        # 1. Location hierarchy tracking (debounced ~6 frames / 300 ms)
+        loc_info = actor.get("location") or {}
+        hierarchy = loc_info.get("hierarchy") or []
+        if hierarchy:
+            loc_key = "|".join(
+                (h.get("id") or h.get("display_name") or "").lower() for h in hierarchy
+            )
+            if loc_key != self._current_loc_key:
+                if loc_key == self._pending_loc_key:
+                    self._pending_loc_count += 1
+                else:
+                    self._pending_loc_key = loc_key
+                    self._pending_loc_count = 1
+                if self._pending_loc_count >= 5:
+                    self._commit_location_change(sid, now_ms, hierarchy, loc_info)
+                    self._current_loc_key = loc_key
+                    self._pending_loc_key = None
+                    self._pending_loc_count = 0
+
+        # 2. Quantum Jump tracking
+        qt_state = qt.get("state")
+        dest_obj = qt.get("destination")
+        if qt_state == "TRAVELING":
+            rem = float(qt.get("remaining_distance_m") or 0.0)
+            if not self._qt_active:
+                self._qt_active = True
+                self._qt_started_ms = now_ms
+                self._qt_origin_uuid = (
+                    self._current_loc_node["uuid"] if self._current_loc_node else None
+                )
+                self._qt_origin_name = self._current_loc_name or "Deep Space"
+                dest_name = dest_obj["display_name"] if dest_obj else "Unknown Destination"
+                sys_hint = (
+                    self._current_loc_node.get("system")
+                    if self._current_loc_node
+                    else None
+                )
+                dest_node = self.catalog.match_name(dest_name, system_hint=sys_hint)
+                self._qt_dest_uuid = dest_node["uuid"] if dest_node else None
+                self._qt_dest_name = dest_node["name"] if dest_node else dest_name
+                self._qt_system = (
+                    (dest_node.get("system") if dest_node else None)
+                    or (sys_hint or "stanton")
+                )
+                self._qt_start_dist_m = rem
+                self._qt_last_rem_m = rem
+                self._qt_ship = vehicle.get("name") or ""
+                if self._qt_start_dist_m <= 0 and self._qt_origin_uuid and self._qt_dest_uuid:
+                    d = self.catalog.distance_between(self._qt_origin_uuid, self._qt_dest_uuid)
+                    if d:
+                        self._qt_start_dist_m = d
+            else:
+                if rem > self._qt_start_dist_m:
+                    self._qt_start_dist_m = rem
+                self._qt_last_rem_m = rem
+        elif self._qt_active:
+            # Quantum jump completed!
+            duration_s = max(0.5, (now_ms - self._qt_started_ms) / 1000.0)
+            traveled_m = max(0.0, self._qt_start_dist_m - self._qt_last_rem_m)
+            if traveled_m <= 0:
+                traveled_m = self._qt_start_dist_m
+            if traveled_m > 10_000.0:
+                self.conn.execute(
+                    """
+                    INSERT INTO quantum_jumps (
+                        session_id, started_at_ms, ended_at_ms,
+                        origin_uuid, origin_name, dest_uuid, dest_name,
+                        system_name, distance_m, duration_s, ship_name
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sid,
+                        self._qt_started_ms,
+                        now_ms,
+                        self._qt_origin_uuid,
+                        self._qt_origin_name,
+                        self._qt_dest_uuid,
+                        self._qt_dest_name,
+                        self._qt_system,
+                        traveled_m,
+                        round(duration_s, 1),
+                        self._qt_ship,
+                    ),
+                )
+                self.conn.execute(
+                    """
+                    UPDATE sessions
+                    SET qt_distance_m = qt_distance_m + ?, jumps_count = jumps_count + 1
+                    WHERE id = ?
+                    """,
+                    (traveled_m, sid),
+                )
+                self.record_event(
+                    "quantum_jump",
+                    f"QT {self._qt_origin_name} → {self._qt_dest_name}",
+                    f"{traveled_m / 1e9:.2f} Gm in {duration_s:.1f}s ({self._qt_ship})",
+                    severity="info",
+                    ts_ms=now_ms,
+                )
+            self._qt_active = False
+
+        # 3. Sub-light flight distance, landing/takeoff & dead-reckoning samples
+        if vehicle:
+            speed = float(vehicle.get("speed") or 0.0)
+            g_force = abs(float(vehicle.get("g_force") or 0.0))
+            is_landed = bool(vehicle.get("is_landed"))
+
+            if qt_state != "TRAVELING" and speed < 2000.0:
+                dist = speed * dt_s
+                self._pending_sublight_m += dist
+                if speed > self._pending_max_speed:
+                    self._pending_max_speed = speed
+                heading_rad = math.radians(float(vehicle.get("heading") or 0.0))
+                self._dr_x += math.sin(heading_rad) * dist
+                self._dr_y += math.cos(heading_rad) * dist
+
+            if g_force > self._pending_peak_g:
+                self._pending_peak_g = g_force
+
+            if self._was_landed is not None and is_landed != self._was_landed:
+                if is_landed:
+                    self.conn.execute(
+                        "UPDATE sessions SET landings = landings + 1 WHERE id = ?", (sid,)
+                    )
+                    self.record_event(
+                        "landing",
+                        f"Touchdown — {self._current_loc_name or 'Surface'}",
+                        f"{vehicle.get('name', 'Ship')}",
+                        severity="nominal",
+                        ts_ms=now_ms,
+                    )
+                else:
+                    self._dr_x = 0.0
+                    self._dr_y = 0.0
+                    self.record_event(
+                        "takeoff",
+                        f"Liftoff — {self._current_loc_name or 'Surface'}",
+                        f"{vehicle.get('name', 'Ship')}",
+                        severity="info",
+                        ts_ms=now_ms,
+                    )
+            self._was_landed = is_landed
+
+            # Sample flight profile at 2 Hz when airborne or near a planet
+            if (now_ms - self._last_sample_ms) >= 500 and (
+                not is_landed or vehicle.get("radar_altitude") is not None
+            ):
+                self._last_sample_ms = now_ms
+                sh = vehicle.get("shields") or {}
+                self.conn.execute(
+                    """
+                    INSERT INTO flight_samples (
+                        session_id, ts_ms, location_name, ship_name, speed,
+                        altitude, radar_altitude, vsi, heading, g_force,
+                        shields, health, dx_m, dy_m
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sid,
+                        now_ms,
+                        self._current_loc_name,
+                        vehicle.get("name", ""),
+                        speed if qt_state != "TRAVELING" else 0.0,
+                        vehicle.get("altitude"),
+                        vehicle.get("radar_altitude"),
+                        float(vehicle.get("vsi") or 0.0),
+                        float(vehicle.get("heading") or 0.0),
+                        g_force,
+                        sh.get("level"),
+                        vehicle.get("health"),
+                        round(self._dr_x, 1),
+                        round(self._dr_y, 1),
+                    ),
+                )
+
+        # 4. Economy (aUEC), CrimeStat & Discrete Events
+        uec = actor.get("uec_balance")
+        if uec is not None and self._last_uec is not None and uec != self._last_uec:
+            delta = int(uec) - int(self._last_uec)
+            sign = "+" if delta > 0 else ""
+            self.record_event(
+                "economy",
+                f"{sign}{delta:,} aUEC",
+                f"Balance: {int(uec):,} aUEC",
+                severity="nominal" if delta > 0 else "caution",
+                ts_ms=now_ms,
+            )
+        if uec is not None:
+            self._last_uec = int(uec)
+
+        cs = int(actor.get("crime_stat") or 0)
+        if cs != self._last_crime_stat:
+            self.record_event(
+                "crimestat",
+                f"CrimeStat {cs}" if cs > 0 else "CrimeStat Cleared",
+                f"Jurisdiction: {loc_info.get('jurisdiction') or 'Lawless'}",
+                severity="warning" if cs > 0 else "nominal",
+                ts_ms=now_ms,
+            )
+            self._last_crime_stat = cs
+
+        for ev in frame.get("events") or []:
+            if ev == "ACTOR_DEAD":
+                self.conn.execute(
+                    "UPDATE sessions SET deaths = deaths + 1 WHERE id = ?", (sid,)
+                )
+                self.record_event("death", "Pilot KIA", self._current_loc_name, "critical", now_ms)
+            elif ev == "ACTOR_DOWNED":
+                self.record_event("downed", "Pilot Incapacitated", self._current_loc_name, "warning", now_ms)
+
+        # 5. Periodic session stats commit (once per second)
+        if (now_ms - self._last_flush_ms) >= 1000:
+            self._last_flush_ms = now_ms
+            ship_name = vehicle.get("name") or ""
+            self.conn.execute(
+                """
+                UPDATE sessions
+                SET ended_at_ms = ?,
+                    end_uec = COALESCE(?, end_uec),
+                    primary_ship = CASE WHEN primary_ship = '' THEN ? ELSE primary_ship END,
+                    sublight_distance_m = sublight_distance_m + ?,
+                    peak_g = MAX(peak_g, ?),
+                    max_speed = MAX(max_speed, ?)
+                WHERE id = ?
+                """,
+                (
+                    now_ms,
+                    self._last_uec,
+                    ship_name,
+                    self._pending_sublight_m,
+                    self._pending_peak_g,
+                    self._pending_max_speed,
+                    sid,
+                ),
+            )
+            self._pending_sublight_m = 0.0
+            self.conn.commit()
+
+        # Return live map interpolation metadata for the UI
+        qt_progress = None
+        if self._qt_active and self._qt_start_dist_m > 0:
+            qt_progress = max(
+                0.0, min(1.0, 1.0 - (self._qt_last_rem_m / self._qt_start_dist_m))
+            )
+
+        return {
+            "session_id": sid,
+            "location_uuid": self._current_loc_node["uuid"] if self._current_loc_node else None,
+            "location_name": self._current_loc_name,
+            "system": self._current_loc_node.get("system") if self._current_loc_node else None,
+            "qt_active": self._qt_active,
+            "qt_origin_uuid": self._qt_origin_uuid,
+            "qt_dest_uuid": self._qt_dest_uuid,
+            "qt_progress": qt_progress,
+        }
+
+    def _commit_location_change(
+        self,
+        sid: int,
+        now_ms: int,
+        hierarchy: list[dict[str, str]],
+        loc_info: dict[str, Any],
+    ) -> None:
+        if self._current_visit_id is not None:
+            self.conn.execute(
+                "UPDATE location_visits SET left_at_ms = ? WHERE id = ?",
+                (now_ms, self._current_visit_id),
+            )
+        node = self.catalog.match_hierarchy(hierarchy)
+        display_name = (
+            node["name"]
+            if node
+            else (hierarchy[-1].get("display_name") or hierarchy[-1].get("id") or "Unknown")
+        )
+        system_name = (
+            node["system"]
+            if node
+            else (hierarchy[0].get("display_name") or "").lower()
+        )
+        cur = self.conn.execute(
+            """
+            INSERT INTO location_visits (
+                session_id, entered_at_ms, location_uuid, location_name,
+                system_name, hierarchy_json, jurisdiction, armistice
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                sid,
+                now_ms,
+                node["uuid"] if node else None,
+                display_name,
+                system_name,
+                json.dumps([h.get("display_name") or h.get("id") for h in hierarchy]),
+                loc_info.get("jurisdiction"),
+                1 if loc_info.get("armistice_zone") else 0,
+            ),
+        )
+        self._current_visit_id = int(cur.lastrowid)
+        self._current_loc_node = node
+        self._current_loc_name = display_name
+        self.conn.commit()
+
+    # ── Read Queries for REST API ──────────────────────────────────────────
+
+    def get_map_overlay_data(self) -> dict[str, Any]:
+        """Return visited location counts + aggregated quantum jump arcs for the Starmap."""
+        visits = self.conn.execute(
+            """
+            SELECT location_uuid, location_name, system_name,
+                   COUNT(*) AS visit_count, MAX(entered_at_ms) AS last_visit_ms
+            FROM location_visits
+            WHERE location_uuid IS NOT NULL
+            GROUP BY location_uuid
+            """
+        ).fetchall()
+
+        jumps = self.conn.execute(
+            """
+            SELECT origin_uuid, origin_name, dest_uuid, dest_name, system_name,
+                   COUNT(*) AS count, SUM(distance_m) AS total_distance_m,
+                   MAX(ended_at_ms) AS last_jump_ms
+            FROM quantum_jumps
+            WHERE origin_uuid IS NOT NULL AND dest_uuid IS NOT NULL
+            GROUP BY origin_uuid, dest_uuid
+            ORDER BY last_jump_ms DESC
+            """
+        ).fetchall()
+
+        return {
+            "visited": [dict(r) for r in visits],
+            "arcs": [dict(r) for r in jumps],
+        }
+
+    def list_sessions(self, limit: int = 40) -> list[dict[str, Any]]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM sessions
+            ORDER BY started_at_ms DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["duration_s"] = max(1, int((d["ended_at_ms"] - d["started_at_ms"]) / 1000))
+            if d["start_uec"] is not None and d["end_uec"] is not None:
+                d["uec_delta"] = d["end_uec"] - d["start_uec"]
+            else:
+                d["uec_delta"] = 0
+            # Attach distinct place names visited in this session
+            places = self.conn.execute(
+                """
+                SELECT DISTINCT location_name FROM location_visits
+                WHERE session_id = ? ORDER BY id ASC LIMIT 8
+                """,
+                (d["id"],),
+            ).fetchall()
+            d["places"] = [p["location_name"] for p in places]
+            out.append(d)
+        return out
+
+    def get_session_detail(self, session_id: int) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        if not row:
+            return None
+        session = dict(row)
+        session["duration_s"] = max(
+            1, int((session["ended_at_ms"] - session["started_at_ms"]) / 1000)
+        )
+        session["uec_delta"] = (
+            (session["end_uec"] - session["start_uec"])
+            if session["start_uec"] is not None and session["end_uec"] is not None
+            else 0
+        )
+        visits = [
+            dict(r)
+            for r in self.conn.execute(
+                "SELECT * FROM location_visits WHERE session_id = ? ORDER BY entered_at_ms ASC",
+                (session_id,),
+            ).fetchall()
+        ]
+        jumps = [
+            dict(r)
+            for r in self.conn.execute(
+                "SELECT * FROM quantum_jumps WHERE session_id = ? ORDER BY started_at_ms ASC",
+                (session_id,),
+            ).fetchall()
+        ]
+        samples = [
+            dict(r)
+            for r in self.conn.execute(
+                "SELECT * FROM flight_samples WHERE session_id = ? ORDER BY ts_ms ASC LIMIT 600",
+                (session_id,),
+            ).fetchall()
+        ]
+        events = [
+            dict(r)
+            for r in self.conn.execute(
+                "SELECT * FROM timeline_events WHERE session_id = ? ORDER BY ts_ms DESC LIMIT 100",
+                (session_id,),
+            ).fetchall()
+        ]
+        return {
+            "session": session,
+            "visits": visits,
+            "jumps": jumps,
+            "samples": samples,
+            "events": events,
+        }
+
+    def get_passport(self) -> dict[str, Any]:
+        """Compute Exploration Passport completion across all systems."""
+        visited_rows = self.conn.execute(
+            """
+            SELECT location_uuid, COUNT(*) AS visits, MAX(entered_at_ms) AS last_visit_ms
+            FROM location_visits
+            WHERE location_uuid IS NOT NULL
+            GROUP BY location_uuid
+            """
+        ).fetchall()
+        visited_map = {r["location_uuid"]: dict(r) for r in visited_rows}
+
+        # Also count parent bodies as visited if any child POI on them was visited
+        expanded = dict(visited_map)
+        for uid, info in visited_map.items():
+            loc = self.catalog.by_uuid.get(uid)
+            while loc and loc.get("parent_uuid"):
+                p_uid = loc["parent_uuid"]
+                if p_uid not in expanded:
+                    expanded[p_uid] = {
+                        "location_uuid": p_uid,
+                        "visits": info["visits"],
+                        "last_visit_ms": info["last_visit_ms"],
+                    }
+                loc = self.catalog.by_uuid.get(p_uid)
+
+        targets = self.catalog.get_passport_targets()
+        systems_out = {}
+        total_targets = 0
+        total_visited = 0
+
+        for sys_name, locs in targets.items():
+            entries = []
+            sys_visited = 0
+            for loc in locs:
+                v = expanded.get(loc["uuid"])
+                is_v = v is not None
+                if is_v:
+                    sys_visited += 1
+                entries.append(
+                    {
+                        "uuid": loc["uuid"],
+                        "name": loc["name"],
+                        "type": loc["type"],
+                        "parent_name": self.catalog.by_uuid.get(loc.get("parent_uuid") or "", {}).get(
+                            "name", ""
+                        ),
+                        "visited": is_v,
+                        "visits": v["visits"] if v else 0,
+                        "last_visit_ms": v["last_visit_ms"] if v else None,
+                    }
+                )
+            total_targets += len(locs)
+            total_visited += sys_visited
+            systems_out[sys_name] = {
+                "visited": sys_visited,
+                "total": len(locs),
+                "pct": round((sys_visited / len(locs)) * 100.0, 1) if locs else 0.0,
+                "locations": entries,
+            }
+
+        totals_row = self.conn.execute(
+            """
+            SELECT COUNT(*) AS sessions,
+                   COALESCE(SUM(qt_distance_m), 0) AS total_qt_m,
+                   COALESCE(SUM(sublight_distance_m), 0) AS total_sublight_m,
+                   COALESCE(SUM(landings), 0) AS total_landings,
+                   COALESCE(SUM(jumps_count), 0) AS total_jumps,
+                   COALESCE(MAX(peak_g), 0) AS record_g
+            FROM sessions
+            """
+        ).fetchone()
+
+        return {
+            "overall": {
+                "visited": total_visited,
+                "total": total_targets,
+                "pct": round((total_visited / total_targets) * 100.0, 1) if total_targets else 0.0,
+            },
+            "career": dict(totals_row) if totals_row else {},
+            "systems": systems_out,
+        }
+
+    def export_all(self) -> dict[str, Any]:
+        return {
+            "exported_at_ms": int(time.time() * 1000),
+            "sessions": self.list_sessions(limit=500),
+            "map_overlay": self.get_map_overlay_data(),
+            "passport": self.get_passport(),
+        }
+
+    def clear_all_data(self) -> None:
+        self.conn.executescript(
+            """
+            DELETE FROM timeline_events;
+            DELETE FROM flight_samples;
+            DELETE FROM quantum_jumps;
+            DELETE FROM location_visits;
+            DELETE FROM sessions;
+            """
+        )
+        self.conn.commit()
+        self.active_session_id = None
+        self._current_loc_key = None
+        self._current_visit_id = None
+        self._qt_active = False
+        self._was_landed = None
