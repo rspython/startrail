@@ -4,6 +4,8 @@
 
 > **Unofficial Project Disclaimer:** This project is unofficial and independent. It is neither endorsed nor supported by Roberts Space Industries or Cloud Imperium Games.
 
+> **WORK IN PROGRESS:** This project is currently a work in progress, i literally had the idea just after the telemetry was dropped.  There's some things i can't do easily as it doesn't give x/y/z co-ords so if it can't work out where you are, you might 'look' like you're in the sun until you get somewhere it knows.  Happy to have people make suggestions etc, but for me this is just a bit of fun.
+
 StarTrail connects read-only to Star Citizen’s native local gRPC Telemetry API (`sc.game.telemetry.v1` on `127.0.0.1:2942`) to record your flights across Stanton, Pyro, and Nyx, plot every Quantum leg and visited body on a zoomable holographic Starmap, graph atmospheric descent profiles, and provide real-time aviation-style GPWS and "Bitching Betty" voice callouts.
 
 ---
