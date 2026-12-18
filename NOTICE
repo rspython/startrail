@@ -22,8 +22,16 @@ by Roberts Space Industries or Cloud Imperium Games.
    manufacturer logos, or proprietary fonts are included in this repository.
 
 3. Community Starmap Coordinate & Version Data
-   Static celestial coordinates cached in data/starmap_live.json and data/starmap_ptu.json
-   are retrieved from the community Star Citizen Wiki API
-   (https://api.star-citizen.wiki/api/locations/positions and /api/game-versions) and
-   enriched with LIVE/PTU version & outpost metadata from the UEX Corp public API
-   (https://api.uexcorp.space/2.0/).
+   - Star Citizen Wiki (https://starcitizen.tools/) & Star Citizen Wiki API
+     (https://api.star-citizen.wiki/api/locations/positions and /api/game-versions),
+     powered by StarCitizenWiki/scunpacked-data and octfx/ScDataDumper:
+     provides the 3D celestial & starmap coordinates cached in data/starmap_live.json
+     and the 3D coordinate base of data/starmap_ptu.json.
+   - UEX Corp (https://uexcorp.space/) & UEX Corp Public API v2.0
+     (https://api.uexcorp.space/2.0/):
+     provides LIVE & PTU patch version verification and supplemental PTU outpost/station
+     metadata used to enrich data/starmap_ptu.json.
+
+4. Typography
+   The web interface references Exo 2, Plus Jakarta Sans, and IBM Plex Mono via Google
+   Fonts (SIL Open Font License 1.1), with standard system font fallbacks when offline.

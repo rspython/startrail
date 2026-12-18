@@ -249,3 +249,25 @@ def test_fastapi_endpoints() -> None:
         assert "Shubin Complex FOE-759" in nyx_names
         # Restore LIVE channel
         client.post("/api/starmap/channel", json={"channel": "live"})
+
+        # Verify multi-tab single audio owner: with 3 WS tabs open, ONLY the armed owner gets 'alerts'
+        with client.websocket_connect("/ws") as ws1, client.websocket_connect("/ws") as ws2, client.websocket_connect("/ws") as ws3:
+            ws1.receive_json()  # hello
+            ws2.receive_json()  # hello
+            ws3.receive_json()  # hello
+
+            ws1.send_json({"type": "claim_audio"})
+            ws3.send_json({"type": "claim_audio"})
+
+            client.post("/api/copilot/test/pull_up")
+
+            def _wait_alert_type(ws):
+                for _ in range(12):
+                    m = ws.receive_json()
+                    if m["type"] in ("alerts", "alerts_visual"):
+                        return m["type"]
+                return None
+
+            assert _wait_alert_type(ws1) == "alerts_visual"
+            assert _wait_alert_type(ws2) == "alerts_visual"
+            assert _wait_alert_type(ws3) == "alerts"

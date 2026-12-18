@@ -22,6 +22,8 @@ let passportData = null;
 let passportSystem = "stanton";
 let bannerTimer = null;
 let lastOverlaySync = 0;
+let activeWs = null;
+let wsReconnectTimer = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -76,12 +78,19 @@ async function apiJson(url, opts = {}) {
   return res.json();
 }
 
+function notifyWsAudio(armed) {
+  if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+    activeWs.send(JSON.stringify({ type: armed ? "claim_audio" : "release_audio" }));
+  }
+}
+
 function ensureAudioArmed() {
   if (!audio.armed) {
     audio.arm(true);
     $("btn-audio-arm").classList.add("armed");
     $("audio-arm-label").textContent = "Voice Armed";
   }
+  notifyWsAudio(true);
 }
 
 // ── VIEW NAVIGATION ────────────────────────────────────────────────────────
@@ -837,8 +846,20 @@ function renderSetup() {
 // ── WEBSOCKET ──────────────────────────────────────────────────────────────
 
 function connectWebSocket() {
+  clearTimeout(wsReconnectTimer);
+  if (activeWs) {
+    try {
+      activeWs.onclose = null;
+      activeWs.close();
+    } catch (_) {}
+  }
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  activeWs = ws;
+
+  ws.onopen = () => {
+    if (audio.armed) notifyWsAudio(true);
+  };
 
   ws.onmessage = (evt) => {
     const msg = JSON.parse(evt.data);
@@ -858,13 +879,30 @@ function connectWebSocket() {
         prependCoPilotLog(alerts);
         alerts.forEach((a) => audio.dispatch(a));
       }
+    } else if (msg.type === "alerts_visual") {
+      // Visual-only update (another tab currently owns voice output)
+      const alerts = msg.alerts || [];
+      if (alerts.length) {
+        showAlertToast(alerts[0]);
+        prependCoPilotLog(alerts);
+      }
+    } else if (msg.type === "audio_disarmed") {
+      if (audio.armed) {
+        audio.arm(false);
+        $("btn-audio-arm").classList.remove("armed");
+        $("audio-arm-label").textContent = "Arm Voice";
+      }
     } else if (msg.type === "data_cleared") {
       loadStarmap(currentSystem);
       if (activeView === "logbook") loadSessions();
       if (activeView === "passport") loadPassport();
     }
   };
-  ws.onclose = () => setTimeout(connectWebSocket, 1500);
+  ws.onclose = () => {
+    if (activeWs === ws) {
+      wsReconnectTimer = setTimeout(connectWebSocket, 1500);
+    }
+  };
 }
 
 // ── BOOTSTRAP ──────────────────────────────────────────────────────────────
@@ -879,6 +917,7 @@ async function init() {
     const armed = audio.arm(!audio.armed);
     armBtn.classList.toggle("armed", armed);
     $("audio-arm-label").textContent = armed ? "Voice Armed" : "Arm Voice";
+    notifyWsAudio(armed);
   };
   audio.onDisarmCallback = () => {
     armBtn.classList.remove("armed");

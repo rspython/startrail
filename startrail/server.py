@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -43,6 +44,7 @@ class RuntimeState:
         self.latest_map_meta: dict[str, Any] | None = None
         self.recent_alerts: list[dict[str, Any]] = []
         self.clients: set[WebSocket] = set()
+        self.audio_owner: WebSocket | None = None
         self._stop_worker: asyncio.Event | None = None
         self._worker_task: asyncio.Task | None = None
 
@@ -57,6 +59,37 @@ class RuntimeState:
                 dead.append(ws)
         for ws in dead:
             self.clients.discard(ws)
+            if self.audio_owner is ws:
+                self.audio_owner = None
+
+    async def broadcast_alerts(self, alerts: list[dict[str, Any]]) -> None:
+        """Send audible 'alerts' strictly to the SINGLE audio_owner tab; all other tabs get visual-only."""
+        if not self.clients or not alerts:
+            return
+        dead: list[WebSocket] = []
+        for ws in list(self.clients):
+            msg_type = "alerts" if ws is self.audio_owner else "alerts_visual"
+            try:
+                await ws.send_json({"type": msg_type, "alerts": alerts})
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.clients.discard(ws)
+            if self.audio_owner is ws:
+                self.audio_owner = None
+
+    async def claim_audio_owner(self, ws: WebSocket) -> None:
+        """Grant sole voice-output ownership to one WebSocket and disarm all other open tabs."""
+        prev = self.audio_owner
+        self.audio_owner = ws
+        for other in list(self.clients):
+            if other is not ws:
+                try:
+                    await other.send_json({"type": "audio_disarmed"})
+                except Exception:
+                    self.clients.discard(other)
+        if prev is not None and prev not in self.clients:
+            pass
 
     def _emit_status_sync(self) -> None:
         asyncio.create_task(
@@ -130,7 +163,7 @@ class RuntimeState:
                         ts_ms=a["ts_ms"],
                     )
                 self.recent_alerts = self.recent_alerts[:40]
-                await self.broadcast({"type": "alerts", "alerts": alerts})
+                await self.broadcast_alerts(alerts)
 
             frame_counter += 1
             # Broadcast frames at 10 Hz to WebSocket UI (every 2nd 20 Hz frame) for smooth efficiency
@@ -216,6 +249,8 @@ async def api_health() -> dict[str, Any]:
         "starmap_version": runtime.catalog.meta.get("game_version", ""),
         "catalog_count": len(runtime.catalog.locations),
         "systems": runtime.catalog.systems,
+        "ws_clients": len(runtime.clients),
+        "has_audio_owner": runtime.audio_owner is not None,
     }
 
 
@@ -302,7 +337,7 @@ async def api_test_alert(msg_key: str) -> dict[str, Any]:
     }
     runtime.recent_alerts.insert(0, alert)
     runtime.recent_alerts = runtime.recent_alerts[:40]
-    await runtime.broadcast({"type": "alerts", "alerts": [alert]})
+    await runtime.broadcast_alerts([alert])
     return {"ok": True, "alert": alert}
 
 
@@ -430,14 +465,24 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             }
         )
         while True:
-            # Keep connection alive; accept ping/noop messages from clients
-            await ws.receive_text()
+            raw = await ws.receive_text()
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            mtype = msg.get("type")
+            if mtype == "claim_audio":
+                await runtime.claim_audio_owner(ws)
+            elif mtype == "release_audio" and runtime.audio_owner is ws:
+                runtime.audio_owner = None
     except WebSocketDisconnect:
         pass
     except Exception:
         pass
     finally:
         runtime.clients.discard(ws)
+        if runtime.audio_owner is ws:
+            runtime.audio_owner = None
 
 
 # Static frontend assets
