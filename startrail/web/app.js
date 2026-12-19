@@ -24,6 +24,8 @@ let bannerTimer = null;
 let lastOverlaySync = 0;
 let lastOverlayVersion = -1;
 let lastRecenterSeq = 0;
+let loadingSystemPromise = null;
+let loadingSystemName = null;
 let activeWs = null;
 let wsReconnectTimer = null;
 
@@ -152,20 +154,35 @@ async function switchStarmapChannel(channel) {
 }
 
 async function loadStarmap(system) {
+  if (loadingSystemName === system && loadingSystemPromise) {
+    return loadingSystemPromise;
+  }
   const switched = currentSystem !== system;
   currentSystem = system;
   document.querySelectorAll("#system-switcher .dock-btn").forEach((b) => {
     b.classList.toggle("active", b.dataset.system === system);
   });
-  const data = await apiJson(`/api/starmap?system=${encodeURIComponent(system)}`);
-  updateChannelBadges(data.channel, data.meta);
-  systemLocations = data.locations || [];
-  starmap.setSystemData(data.system, systemLocations, data.overlay);
-  if (switched) {
-    starmap.selectedUuid = null;
-    $("map-inspector").classList.add("hidden");
-  }
-  renderArcsList(data.overlay?.arcs || [], data.overlay?.tracks || [], data.system);
+  loadingSystemName = system;
+  loadingSystemPromise = (async () => {
+    try {
+      const data = await apiJson(`/api/starmap?system=${encodeURIComponent(system)}`);
+      if (currentSystem !== system) return;
+      updateChannelBadges(data.channel, data.meta);
+      systemLocations = data.locations || [];
+      starmap.setSystemData(data.system, systemLocations, data.overlay);
+      if (switched) {
+        starmap.selectedUuid = null;
+        $("map-inspector").classList.add("hidden");
+      }
+      renderArcsList(data.overlay?.arcs || [], data.overlay?.tracks || [], data.system);
+    } finally {
+      if (loadingSystemName === system) {
+        loadingSystemName = null;
+        loadingSystemPromise = null;
+      }
+    }
+  })();
+  return loadingSystemPromise;
 }
 
 function fmtType(t) {
@@ -966,7 +983,9 @@ async function init() {
   starmap = new StarmapCanvas($("starmap-canvas"), {
     onSelect: (loc, visit) => openInspector(loc, visit),
     onScaleChange: (txt) => ($("map-scale-text").textContent = txt),
+    onFollowChange: (on) => $("btn-map-follow").classList.toggle("active", Boolean(on)),
   });
+  $("btn-map-follow").classList.toggle("active", starmap.followShip);
   initMapSearch();
 
   $("btn-close-inspector").onclick = () => {
@@ -988,7 +1007,12 @@ async function init() {
     btn.onclick = () => switchStarmapChannel(btn.dataset.channel);
   });
   document.querySelectorAll("#system-switcher .dock-btn").forEach((btn) => {
-    btn.onclick = () => loadStarmap(btn.dataset.system);
+    btn.onclick = () => {
+      if (btn.dataset.system !== lastPlayerSystem) {
+        starmap.setFollowShip(false);
+      }
+      loadStarmap(btn.dataset.system);
+    };
   });
   document.querySelectorAll("[data-layer]").forEach((btn) => {
     btn.onclick = () => {
@@ -997,9 +1021,8 @@ async function init() {
       starmap.setLayer(btn.dataset.layer, on);
     };
   });
-  $("btn-map-follow").onclick = async (e) => {
-    const on = !e.currentTarget.classList.contains("active");
-    e.currentTarget.classList.toggle("active", on);
+  $("btn-map-follow").onclick = async () => {
+    const on = !starmap.followShip;
     if (on && lastPlayerSystem && lastPlayerSystem !== currentSystem) {
       await loadStarmap(lastPlayerSystem);
     }

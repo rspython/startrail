@@ -85,11 +85,12 @@ function altColor(ragl) {
 }
 
 export class StarmapCanvas {
-  constructor(canvas, { onSelect, onScaleChange } = {}) {
+  constructor(canvas, { onSelect, onScaleChange, onFollowChange } = {}) {
     this.canvas = canvas;
     this.ctx = canvas.getContext("2d");
     this.onSelect = onSelect || (() => {});
     this.onScaleChange = onScaleChange || (() => {});
+    this.onFollowChange = onFollowChange || (() => {});
 
     this.system = "stanton";
     this.locations = [];
@@ -106,7 +107,9 @@ export class StarmapCanvas {
       pois: true,
       heatmap: true,
     };
-    this.followShip = false;
+    this.followShip = true;
+    this._autoZoomRegime = null;
+    this._manualZoomLocked = false;
 
     this.cam = {
       cx: 0,
@@ -180,7 +183,14 @@ export class StarmapCanvas {
     this.locations = locations || [];
     this.byUuid = new Map(this.locations.map((l) => [l.uuid, l]));
     this.setOverlay(overlay);
-    if (changed) this.resetCamera();
+    if (changed) {
+      this._autoZoomRegime = null;
+      this._manualZoomLocked = false;
+      this.resetCamera({ keepFollow: this.followShip });
+    }
+    if (this.followShip && this.liveMeta && (this.liveMeta.system || "").toLowerCase() === system) {
+      this._applyFollowCamera(true);
+    }
   }
 
   setOverlay(overlay) {
@@ -213,72 +223,185 @@ export class StarmapCanvas {
     this.liveFrame = frame;
     this.liveMeta = mapMeta;
     if (this.followShip && mapMeta) {
-      const pos = this._getLiveShipWorldPos();
-      if (pos) {
-        this.targetCam.cx = pos.x;
-        this.targetCam.cy = pos.y;
-        this.targetCam.cz = pos.z;
+      const liveSys = (mapMeta.system || "").toLowerCase();
+      if (!liveSys || liveSys === this.system) {
+        this._applyFollowCamera(false);
       }
     }
+    this._needsImmediateRender = true;
   }
 
-  setLayer(name, enabled) {
-    this.layers[name] = enabled;
-  }
-
-  setFollowShip(enabled) {
-    this.followShip = enabled;
-    if (enabled) {
-      this.focusLiveShip({ keepZoomIfClose: true });
+  /** Compute the ideal flight regime & automatic zoom (mpp) for the ship's current altitude/location. */
+  _computeAutoZoom(pos) {
+    const sysDefault = SYSTEM_DEFAULT_SCALE[this.system] || 1.2e8;
+    if (!pos) {
+      return { regime: "space", mpp: sysDefault, tilt: 0.68 };
     }
+
+    const v = this.liveFrame?.vehicle || null;
+    const ragl = v?.radar_altitude;
+    const alt = v?.altitude;
+    const effAlt = ragl != null ? ragl : alt;
+
+    // 1. Active Quantum Travel -> zoom out to frame route & tighten smoothly as we approach destination
+    if (pos.inQt) {
+      const rem = pos.remainingM ?? 1.5e10;
+      const legDist =
+        pos.origin && pos.dest
+          ? Math.hypot(pos.dest.x - pos.origin.x, pos.dest.y - pos.origin.y, pos.dest.z - pos.origin.z)
+          : rem;
+      const span = Math.max(rem, Math.min(legDist, rem * 1.6));
+      const mpp = Math.max(3.5e6, Math.min(sysDefault, span / 220));
+      return { regime: "qt", mpp, tilt: 0.66 };
+    }
+
+    // 2. Approximate jurisdiction sector in deep space -> wide sector view
+    if (pos.approxRegion) {
+      return { regime: "space", mpp: Math.min(sysDefault, 3.2e7), tilt: 0.68 };
+    }
+
+    // 3. Down near / on a planet or moon surface -> zoom in cleanly to aviation track scale!
+    const node = pos.node || null;
+    const isSurfacePoi =
+      node && (node.type === "Outpost" || node.type === "LandingZone" || node.type === "PointOfInterest");
+    const isPlanetOrMoon = node && (node.type === "Planet" || node.type === "Moon");
+
+    if ((effAlt != null && effAlt <= 3500) || (pos.onSurface && (effAlt == null || effAlt <= 3500)) || (isSurfacePoi && (effAlt == null || effAlt <= 3500))) {
+      // Frame the live dead-reckoned flight ribbon cleanly as it grows
+      let trackSpanM = 0;
+      const liveTrack = this.liveMeta?.live_track;
+      if (liveTrack && liveTrack.length >= 2) {
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        for (const pt of liveTrack) {
+          const dx = pt.dx_m || 0;
+          const dy = pt.dy_m || 0;
+          if (dx < minX) minX = dx;
+          if (dx > maxX) maxX = dx;
+          if (dy < minY) minY = dy;
+          if (dy > maxY) maxY = dy;
+        }
+        trackSpanM = Math.max(maxX - minX, maxY - minY);
+      }
+      const mpp = Math.max(95, Math.min(2400, Math.max((effAlt || 0) * 0.55, trackSpanM / 280, 145)));
+      return { regime: "surface", mpp, tilt: 0.54 };
+    }
+
+    // 4. High atmosphere / orbital descent / around a Planet or Moon -> 3D planet globe view!
+    if ((effAlt != null && effAlt <= 95_000) || isPlanetOrMoon) {
+      const bodyNode =
+        isPlanetOrMoon
+          ? node
+          : this.liveMeta?.dr_body_uuid
+            ? this.byUuid.get(this.liveMeta.dr_body_uuid)
+            : node?.parent_uuid
+              ? this.byUuid.get(node.parent_uuid)
+              : null;
+      const bodyR = this._bodyRadiusM(bodyNode);
+      const globeMpp = Math.max(1800, bodyR / 135);
+      // Smoothly transition between 3.5 km surface scale and 95 km full globe view
+      const frac = effAlt != null ? Math.max(0, Math.min(1, (effAlt - 3500) / 55_000)) : 1;
+      const mpp = 2400 + (globeMpp - 2400) * frac;
+      return { regime: "planet_orbit", mpp: Math.max(1600, mpp), tilt: 0.62 };
+    }
+
+    // 5. Departed into space -> zoom out to wide space scale
+    if (pos.departed) {
+      return { regime: "space", mpp: Math.min(sysDefault, 5.5e7), tilt: 0.68 };
+    }
+
+    // 6. Orbital station (near a planet) vs Deep-space station (Lagrange / Belt / Gateway)
+    if (node) {
+      const parent = node.parent_uuid ? this.byUuid.get(node.parent_uuid) : null;
+      if (parent && (parent.type === "Planet" || parent.type === "Moon")) {
+        const bodyR = this._bodyRadiusM(parent);
+        return { regime: "station_orbit", mpp: Math.max(1.2e6, bodyR / 80), tilt: 0.64 };
+      }
+      return { regime: "space", mpp: Math.min(sysDefault, 3.8e7), tilt: 0.68 };
+    }
+
+    return { regime: "space", mpp: sysDefault, tilt: 0.68 };
   }
 
-  /** Smoothly fly & zoom the Starmap camera to the player's current position (respawn, nav fix, follow). */
-  focusLiveShip({ keepZoomIfClose = false } = {}) {
+  _applyFollowCamera(forceZoom = false) {
     const pos = this._getLiveShipWorldPos();
     if (!pos) {
-      // Deep space with no nav fix — show system overview rather than focusing inside the star
-      this.resetCamera();
-      this._needsImmediateRender = true;
+      // Deep space with no nav fix -> zoom out cleanly to full star system overview
+      if (forceZoom || this._autoZoomRegime !== "space") {
+        this._autoZoomRegime = "space";
+        this._manualZoomLocked = false;
+        const mpp = SYSTEM_DEFAULT_SCALE[this.system] || 1.2e8;
+        this.targetCam.cx = 0;
+        this.targetCam.cy = 0;
+        this.targetCam.cz = 0;
+        this.targetCam.mpp = mpp;
+      }
       return false;
     }
+
     this.targetCam.cx = pos.x;
     this.targetCam.cy = pos.y;
     this.targetCam.cz = pos.z;
 
-    if (pos.onSurface) {
-      if (!keepZoomIfClose || this.targetCam.mpp > 1800) {
-        this.targetCam.mpp = 260;
-      }
-    } else if (pos.inQt) {
-      const dist = pos.remainingM || (pos.origin && pos.dest ? Math.hypot(pos.dest.x - pos.origin.x, pos.dest.y - pos.origin.y, pos.dest.z - pos.origin.z) : 1.5e10);
-      this.targetCam.mpp = Math.max(2e6, Math.min(SYSTEM_DEFAULT_SCALE[this.system] || 1.2e8, dist / 260));
-    } else if (pos.approxRegion) {
-      this.targetCam.mpp = 1.4e7;
-    } else if (pos.node) {
-      const t = pos.node.type;
-      const desired =
-        t === "Planet" ? 5.5e6 :
-        t === "Moon" ? 2.4e6 :
-        (t === "Outpost" || t === "PointOfInterest") ? 1.6e5 :
-        2.2e6; // Stations, LandingZones, Jump Points
-      if (!keepZoomIfClose || this.targetCam.mpp > desired * 3 || this.targetCam.mpp < desired * 0.05) {
-        this.targetCam.mpp = desired;
+    const auto = this._computeAutoZoom(pos);
+    const regimeChanged = this._autoZoomRegime !== auto.regime;
+    if (regimeChanged) {
+      this._autoZoomRegime = auto.regime;
+      // Entering a new flight regime (e.g. surface <-> planet orbit <-> QT <-> space) resumes auto-zoom!
+      this._manualZoomLocked = false;
+    }
+
+    if (forceZoom || regimeChanged || !this._manualZoomLocked) {
+      this.targetCam.mpp = auto.mpp;
+      if ((forceZoom || regimeChanged) && this._drag === null) {
+        this.targetCam.tilt = auto.tilt;
       }
     }
     this._needsImmediateRender = true;
     return true;
   }
 
-  resetCamera() {
+  setLayer(name, enabled) {
+    this.layers[name] = enabled;
+    this._needsImmediateRender = true;
+  }
+
+  setFollowShip(enabled) {
+    const next = Boolean(enabled);
+    const changed = this.followShip !== next;
+    this.followShip = next;
+    if (next) {
+      this._manualZoomLocked = false;
+      this._applyFollowCamera(true);
+    }
+    if (changed) {
+      this.onFollowChange(this.followShip);
+    }
+  }
+
+  /** Smoothly fly & zoom the Starmap camera to the player's current position (respawn, nav fix, follow). */
+  focusLiveShip() {
+    this._manualZoomLocked = false;
+    return this._applyFollowCamera(true);
+  }
+
+  resetCamera({ keepFollow = false } = {}) {
+    if (!keepFollow && this.followShip) {
+      this.followShip = false;
+      this.onFollowChange(false);
+    }
     const mpp = SYSTEM_DEFAULT_SCALE[this.system] || 1.2e8;
     this.targetCam = { cx: 0, cy: 0, cz: 0, mpp, yaw: 0.24, tilt: 0.68 };
+    this._needsImmediateRender = true;
   }
 
   focusTrack(track) {
     if (!track || !track.anchor_uuid || !track.points || track.points.length < 2) return;
     const anchor = this.byUuid.get(track.anchor_uuid);
     if (!anchor) return;
+    if (this.followShip) {
+      this.followShip = false;
+      this.onFollowChange(false);
+    }
     const body = track.body_uuid ? this.byUuid.get(track.body_uuid) : null;
     const tf = this._tangentFrame(anchor, body);
 
@@ -302,11 +425,16 @@ export class StarmapCanvas {
     this.targetCam.cz = centerWorld[2];
     this.targetCam.tilt = 0.52; // crisp 3D aviation oblique angle so altitude drop-stems stand out!
     this.targetCam.mpp = Math.max(4, spanM / 460);
+    this._needsImmediateRender = true;
   }
 
   focusLocation(uuid, zoomFactor = null) {
     const loc = this.byUuid.get(uuid);
     if (!loc) return;
+    if (this.followShip) {
+      this.followShip = false;
+      this.onFollowChange(false);
+    }
     this.selectedUuid = uuid;
     this.targetCam.cx = loc.x;
     this.targetCam.cy = loc.y;
@@ -326,6 +454,7 @@ export class StarmapCanvas {
     } else {
       this.targetCam.mpp = 4500;
     }
+    this._needsImmediateRender = true;
     this.onSelect(loc, this.visitedMap.get(uuid) || null);
   }
 
@@ -347,7 +476,6 @@ export class StarmapCanvas {
       this.canvas.setPointerCapture(e.pointerId);
       const isTilt = e.button === 2 || e.shiftKey;
       this._drag = { x: e.clientX, y: e.clientY, startX: e.clientX, startY: e.clientY, moved: false, isTilt };
-      if (!isTilt) this.followShip = false;
     });
 
     this.canvas.addEventListener("pointermove", (e) => {
@@ -358,8 +486,13 @@ export class StarmapCanvas {
       if (this._drag) {
         const dx = e.clientX - this._drag.x;
         const dy = e.clientY - this._drag.y;
-        if (Math.hypot(e.clientX - this._drag.startX, e.clientY - this._drag.startY) > 4) {
+        if (Math.hypot(e.clientX - this._drag.startX, e.clientY - this._drag.startY) > 6) {
           this._drag.moved = true;
+          // Only disengage Follow when the user actually pans/drags the map (never on simple click or 3D tilt!)
+          if (!this._drag.isTilt && this.followShip) {
+            this.followShip = false;
+            this.onFollowChange(false);
+          }
         }
         this._drag.x = e.clientX;
         this._drag.y = e.clientY;
@@ -367,7 +500,7 @@ export class StarmapCanvas {
         if (this._drag.isTilt) {
           this.targetCam.yaw += dx * 0.0065;
           this.targetCam.tilt = Math.max(0.18, Math.min(1.0, this.targetCam.tilt + dy * 0.0045));
-        } else {
+        } else if (this._drag.moved) {
           const cosY = Math.cos(this.cam.yaw);
           const sinY = Math.sin(this.cam.yaw);
           const worldDx = -dx * this.cam.mpp;
@@ -375,6 +508,7 @@ export class StarmapCanvas {
           this.targetCam.cx += worldDx * cosY - worldDy * sinY;
           this.targetCam.cy += worldDx * sinY + worldDy * cosY;
         }
+        this._needsImmediateRender = true;
         return;
       }
 
@@ -409,6 +543,11 @@ export class StarmapCanvas {
         const factor = e.deltaY > 0 ? 1.24 : 1 / 1.24;
         // Deep continuous zoom from 420 Mm/px all the way down to 3 m/px local aviation scale!
         this.targetCam.mpp = Math.max(3, Math.min(4.2e8, this.targetCam.mpp * factor));
+        if (this.followShip) {
+          // Respect manual wheel zoom within current flight regime; auto-zoom resumes on next regime change
+          this._manualZoomLocked = true;
+        }
+        this._needsImmediateRender = true;
       },
       { passive: false }
     );
@@ -597,20 +736,23 @@ export class StarmapCanvas {
     const dcx = this.targetCam.cx - this.cam.cx;
     const dcy = this.targetCam.cy - this.cam.cy;
     const dcz = this.targetCam.cz - this.cam.cz;
-    const dmpp = this.targetCam.mpp - this.cam.mpp;
+    const logMpp = Math.log(Math.max(3, this.cam.mpp));
+    const logTarget = Math.log(Math.max(3, this.targetCam.mpp));
+    const dLogMpp = logTarget - logMpp;
     const dyaw = this.targetCam.yaw - this.cam.yaw;
     const dtilt = this.targetCam.tilt - this.cam.tilt;
 
     this.cam.cx += dcx * k;
     this.cam.cy += dcy * k;
     this.cam.cz += dcz * k;
-    this.cam.mpp += dmpp * k;
+    // Logarithmic zoom lerp: smooth cinematic speed both diving into planets AND pulling back to space!
+    this.cam.mpp = Math.exp(logMpp + dLogMpp * 0.12);
     this.cam.yaw += dyaw * k;
     this.cam.tilt += dtilt * k;
 
     const camMoving =
       this._drag !== null ||
-      Math.abs(dmpp) > Math.max(1.0, this.cam.mpp * 0.0005) ||
+      Math.abs(dLogMpp) > 0.002 ||
       Math.abs(dyaw) > 0.0005 ||
       Math.abs(dtilt) > 0.0005 ||
       Math.hypot(dcx, dcy, dcz) > Math.max(5.0, this.cam.mpp * 0.15);
