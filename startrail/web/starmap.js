@@ -234,6 +234,37 @@ export class StarmapCanvas {
     }
   }
 
+  /** Compute 3D world coordinates for Orbital Markers (OM-1..OM-6) around a planet/moon. */
+  _omWorldPos(body, omLabel) {
+    if (!body || !omLabel) return null;
+    const omR = this._bodyRadiusM(body) * 1.42;
+    const offsets = {
+      "OM-1": [0, 0, omR],
+      "OM-2": [0, 0, -omR],
+      "OM-3": [0, omR, 0],
+      "OM-4": [0, -omR, 0],
+      "OM-5": [omR, 0, 0],
+      "OM-6": [-omR, 0, 0],
+    };
+    const off = offsets[omLabel.toUpperCase()];
+    if (!off) return null;
+    return { x: body.x + off[0], y: body.y + off[1], z: body.z + off[2] };
+  }
+
+  /** Effective altitude (m): uses radar AGL below 500m, cleanly falls back to MSL above 500m. */
+  _effectiveAltitudeM() {
+    const v = this.liveFrame?.vehicle || null;
+    if (!v) return null;
+    const ragl = v.radar_altitude;
+    const alt = v.altitude;
+    const landed = Boolean(v.is_landed);
+    if (landed) return 0;
+    // Above ~500m, Star Citizen radar_altitude can read 0 or null — always trust MSL altitude there!
+    if (alt != null && alt > 600 && (ragl == null || ragl < 1)) return alt;
+    if (ragl != null && ragl > 0.05 && (alt == null || alt < 1500)) return ragl;
+    return alt != null ? alt : ragl;
+  }
+
   /** Compute the ideal flight regime & automatic zoom (mpp) for the ship's current altitude/location. */
   _computeAutoZoom(pos) {
     const sysDefault = SYSTEM_DEFAULT_SCALE[this.system] || 1.2e8;
@@ -241,13 +272,14 @@ export class StarmapCanvas {
       return { regime: "space", mpp: sysDefault, tilt: 0.68 };
     }
 
-    const v = this.liveFrame?.vehicle || null;
-    const ragl = v?.radar_altitude;
-    const alt = v?.altitude;
-    const effAlt = ragl != null ? ragl : alt;
+    const effAlt = this._effectiveAltitudeM();
 
-    // 1. Active Quantum Travel -> zoom out to frame route & tighten smoothly as we approach destination
+    // 1. Active Quantum Travel -> zoom out to frame route (orbital OM hop vs cross-system jump)
     if (pos.inQt) {
+      if (pos.orbitalQt && pos.body) {
+        const bodyR = this._bodyRadiusM(pos.body);
+        return { regime: "planet_orbit", mpp: Math.max(2200, bodyR / 105), tilt: 0.62 };
+      }
       const rem = pos.remainingM ?? 1.5e10;
       const legDist =
         pos.origin && pos.dest
@@ -258,19 +290,24 @@ export class StarmapCanvas {
       return { regime: "qt", mpp, tilt: 0.66 };
     }
 
-    // 2. Approximate jurisdiction sector in deep space -> wide sector view
+    // 2. Holding at an Orbital Marker (OM-1..OM-6) -> frame full 3D planet globe + OM ring cleanly!
+    if (pos.atOrbitalMarker && pos.body) {
+      const bodyR = this._bodyRadiusM(pos.body);
+      return { regime: "planet_orbit", mpp: Math.max(2200, bodyR / 105), tilt: 0.62 };
+    }
+
+    // 3. Approximate jurisdiction sector in deep space -> wide sector view
     if (pos.approxRegion) {
       return { regime: "space", mpp: Math.min(sysDefault, 3.2e7), tilt: 0.68 };
     }
 
-    // 3. Down near / on a planet or moon surface -> zoom in cleanly to aviation track scale!
     const node = pos.node || null;
     const isSurfacePoi =
       node && (node.type === "Outpost" || node.type === "LandingZone" || node.type === "PointOfInterest");
     const isPlanetOrMoon = node && (node.type === "Planet" || node.type === "Moon");
 
-    if ((effAlt != null && effAlt <= 3500) || (pos.onSurface && (effAlt == null || effAlt <= 3500)) || (isSurfacePoi && (effAlt == null || effAlt <= 3500))) {
-      // Frame the live dead-reckoned flight ribbon cleanly as it grows
+    // 4. Full local aviation zoom reached by <= 3 km altitude (MSL or AGL) so zooming completes well above 500m radar handoff!
+    if ((effAlt != null && effAlt <= 3000) || (isSurfacePoi && effAlt == null)) {
       let trackSpanM = 0;
       const liveTrack = this.liveMeta?.live_track;
       if (liveTrack && liveTrack.length >= 2) {
@@ -285,12 +322,13 @@ export class StarmapCanvas {
         }
         trackSpanM = Math.max(maxX - minX, maxY - minY);
       }
-      const mpp = Math.max(95, Math.min(2400, Math.max((effAlt || 0) * 0.55, trackSpanM / 280, 145)));
+      // Full crisp local zoom (~150-240 m/px) by 3 km, expanding smoothly only if the flight track grows wider
+      const mpp = Math.max(110, Math.min(1800, Math.max(trackSpanM / 280, 185)));
       return { regime: "surface", mpp, tilt: 0.54 };
     }
 
-    // 4. High atmosphere / orbital descent / around a Planet or Moon -> 3D planet globe view!
-    if ((effAlt != null && effAlt <= 95_000) || isPlanetOrMoon) {
+    // 5. High orbital descent (3 km -> 180 km MSL): start zooming in high up & smoothly reach full zoom by 3 km!
+    if ((effAlt != null && effAlt <= 180_000) || isPlanetOrMoon) {
       const bodyNode =
         isPlanetOrMoon
           ? node
@@ -300,19 +338,23 @@ export class StarmapCanvas {
               ? this.byUuid.get(node.parent_uuid)
               : null;
       const bodyR = this._bodyRadiusM(bodyNode);
-      const globeMpp = Math.max(1800, bodyR / 135);
-      // Smoothly transition between 3.5 km surface scale and 95 km full globe view
-      const frac = effAlt != null ? Math.max(0, Math.min(1, (effAlt - 3500) / 55_000)) : 1;
-      const mpp = 2400 + (globeMpp - 2400) * frac;
-      return { regime: "planet_orbit", mpp: Math.max(1600, mpp), tilt: 0.62 };
+      const globeMpp = Math.max(2200, bodyR / 110);
+      const fullZoomMpp = 195;
+      if (effAlt != null && effAlt <= 180_000) {
+        // Logarithmic curve from 180 km (full globe) down to 3 km (full local zoom)
+        const t = Math.max(0, Math.min(1, Math.log(effAlt / 3000) / Math.log(180_000 / 3000)));
+        const mpp = Math.exp(Math.log(fullZoomMpp) + (Math.log(globeMpp) - Math.log(fullZoomMpp)) * t);
+        return { regime: "planet_descent", mpp, tilt: 0.54 + 0.08 * t };
+      }
+      return { regime: "planet_orbit", mpp: globeMpp, tilt: 0.62 };
     }
 
-    // 5. Departed into space -> zoom out to wide space scale
+    // 6. Departed into space -> zoom out to wide space scale
     if (pos.departed) {
       return { regime: "space", mpp: Math.min(sysDefault, 5.5e7), tilt: 0.68 };
     }
 
-    // 6. Orbital station (near a planet) vs Deep-space station (Lagrange / Belt / Gateway)
+    // 7. Orbital station (near a planet) vs Deep-space station (Lagrange / Belt / Gateway)
     if (node) {
       const parent = node.parent_uuid ? this.byUuid.get(node.parent_uuid) : null;
       if (parent && (parent.type === "Planet" || parent.type === "Moon")) {
@@ -647,25 +689,62 @@ export class StarmapCanvas {
     // True deep space (bed-logged / system-only hierarchy with no anchor) — NEVER draw in the sun!
     if (fix === "deep_space") return null;
 
+    // 1. Orbital Marker Quantum Jump (e.g. Hurston -> OM-1 around planet)
+    if (this.liveMeta.qt_active && this.liveMeta.qt_dest_om && this.liveMeta.qt_dest_body_uuid) {
+      const body = this.byUuid.get(this.liveMeta.qt_dest_body_uuid);
+      const destPos = this._omWorldPos(body, this.liveMeta.qt_dest_om);
+      if (body && destPos) {
+        let originPos = this.liveMeta.qt_origin_om
+          ? this._omWorldPos(body, this.liveMeta.qt_origin_om)
+          : null;
+        if (!originPos && this.liveMeta.qt_origin_uuid) {
+          const origNode = this.byUuid.get(this.liveMeta.qt_origin_uuid);
+          if (origNode && origNode.type !== "Star") originPos = origNode;
+        }
+        if (!originPos) originPos = body;
+        const p = Math.max(0, Math.min(1, this.liveMeta.qt_progress ?? 0));
+        return {
+          x: originPos.x + (destPos.x - originPos.x) * p,
+          y: originPos.y + (destPos.y - originPos.y) * p,
+          z: originPos.z + (destPos.z - originPos.z) * p,
+          inQt: true,
+          orbitalQt: true,
+          inboundUnknownOrigin: false,
+          onSurface: false,
+          origin: originPos,
+          dest: destPos,
+          body,
+          remainingM: this.liveMeta.qt_remaining_m,
+        };
+      }
+    }
+
+    // 2. Standard inter-body Quantum Jump (also supports originating from an Orbital Marker!)
     if (this.liveMeta.qt_active && this.liveMeta.qt_dest_uuid) {
       const b = this.byUuid.get(this.liveMeta.qt_dest_uuid);
       if (b) {
-        if (this.liveMeta.qt_origin_uuid) {
-          const a = this.byUuid.get(this.liveMeta.qt_origin_uuid);
-          if (a && a.type !== "Star") {
-            const p = Math.max(0, Math.min(1, this.liveMeta.qt_progress ?? 0));
-            return {
-              x: a.x + (b.x - a.x) * p,
-              y: a.y + (b.y - a.y) * p,
-              z: a.z + (b.z - a.z) * p,
-              inQt: true,
-              inboundUnknownOrigin: false,
-              onSurface: false,
-              origin: a,
-              dest: b,
-              remainingM: this.liveMeta.qt_remaining_m,
-            };
-          }
+        let a = null;
+        if (this.liveMeta.qt_origin_om && this.liveMeta.qt_origin_body_uuid) {
+          const oBody = this.byUuid.get(this.liveMeta.qt_origin_body_uuid);
+          a = this._omWorldPos(oBody, this.liveMeta.qt_origin_om);
+        }
+        if (!a && this.liveMeta.qt_origin_uuid) {
+          const cand = this.byUuid.get(this.liveMeta.qt_origin_uuid);
+          if (cand && cand.type !== "Star") a = cand;
+        }
+        if (a) {
+          const p = Math.max(0, Math.min(1, this.liveMeta.qt_progress ?? 0));
+          return {
+            x: a.x + (b.x - a.x) * p,
+            y: a.y + (b.y - a.y) * p,
+            z: a.z + (b.z - a.z) * p,
+            inQt: true,
+            inboundUnknownOrigin: false,
+            onSurface: false,
+            origin: a,
+            dest: b,
+            remainingM: this.liveMeta.qt_remaining_m,
+          };
         }
         // Started mid-QT without a known origin: place ship at exact remaining_distance_m closing on dest
         const rem = Math.max(100_000, Math.min(4.5e10, this.liveMeta.qt_remaining_m || 2e9));
@@ -692,6 +771,25 @@ export class StarmapCanvas {
           origin: null,
           dest: b,
           remainingM: rem,
+        };
+      }
+    }
+
+    // 3. Holding at an Orbital Marker (OM-1..OM-6) after jumping around a planet
+    if (fix === "orbital_marker" && this.liveMeta.om_label && this.liveMeta.om_body_uuid) {
+      const body = this.byUuid.get(this.liveMeta.om_body_uuid);
+      const omPos = this._omWorldPos(body, this.liveMeta.om_label);
+      if (body && omPos) {
+        return {
+          x: omPos.x,
+          y: omPos.y,
+          z: omPos.z,
+          inQt: false,
+          onSurface: false,
+          atOrbitalMarker: true,
+          omLabel: this.liveMeta.om_label,
+          body,
+          node: body,
         };
       }
     }
@@ -1646,14 +1744,16 @@ export class StarmapCanvas {
     ctx.restore();
 
     const shipLabel = this.liveFrame?.vehicle?.name || "Pilot";
-    const ragl = this.liveFrame?.vehicle?.radar_altitude;
+    const effAlt = this._effectiveAltitudeM();
     const suffix = pos.inboundUnknownOrigin
       ? ` · INBOUND ${formatDistance(pos.remainingM)}`
-      : pos.onSurface && ragl != null
-        ? ` · ${Math.round(ragl)}m`
-        : pos.departed
-          ? " · DEPARTING"
-          : "";
+      : pos.atOrbitalMarker && pos.omLabel
+        ? ` · ${pos.omLabel}`
+        : pos.onSurface && effAlt != null
+          ? ` · ${Math.round(effAlt)}m`
+          : pos.departed
+            ? " · DEPARTING"
+            : "";
     ctx.font = '500 10.5px "Exo 2", sans-serif';
     ctx.fillStyle = pos.inQt ? "#52C8FF" : "#4DE0A5";
     ctx.fillText(`${shipLabel}${suffix}`, p.sx + 13, p.sy - 13);

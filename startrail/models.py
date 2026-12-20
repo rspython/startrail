@@ -200,6 +200,8 @@ def proto_to_frame(resp: Any, source: str = "live") -> dict[str, Any]:
         qt = vs.quantum_travel if vs.HasField("quantum_travel") else None
         mm = vs.master_mode if vs.HasField("master_mode") else None
 
+        is_landed_val = bool(fl_st.is_landed) if fl_st else False
+
         alt_val = None
         if fl_in and fl_in.HasField("altitude"):
             raw_alt = float(fl_in.altitude)
@@ -209,8 +211,11 @@ def proto_to_frame(resp: Any, source: str = "live") -> dict[str, Any]:
         radar_alt = None
         if fl_in:
             raw_ragl = float(fl_in.radar_altitude)
-            if raw_ragl < 999_999.0 and raw_ragl >= 0.0:
-                radar_alt = round(raw_ragl, 1)
+            # In live SC telemetry, radar_altitude defaults to 0.0 above ~500m AGL or in space
+            # when the radar altimeter has no ground return — ignore 0.0 when airborne!
+            if 0.0 <= raw_ragl < 999_999.0:
+                if raw_ragl > 0.05 or is_landed_val or (alt_val is not None and alt_val <= 60.0):
+                    radar_alt = round(raw_ragl, 1)
 
         frame["vehicle"] = {
             "name": vs.name or vs.class_name,
@@ -219,7 +224,7 @@ def proto_to_frame(resp: Any, source: str = "live") -> dict[str, Any]:
             "lights_enabled": bool(vs.lights_enabled),
             "health": round(float(vs.health), 3) if vs.HasField("health") else None,
             "master_mode": _MASTER_MODE_MAP.get(mm.mode, "UNSPECIFIED") if mm else None,
-            "is_landed": bool(fl_st.is_landed) if fl_st else False,
+            "is_landed": is_landed_val,
             "gear": _DEPLOYMENT_MAP.get(fl_st.gear, "UNSPECIFIED")
             if fl_st and fl_st.HasField("gear")
             else None,

@@ -362,10 +362,11 @@ async def api_test_alert(msg_key: str) -> dict[str, Any]:
 
 
 @app.get("/api/starmap")
-async def api_starmap(system: str = "stanton") -> dict[str, Any]:
+async def api_starmap(system: str = "stanton", scope: str = "session") -> dict[str, Any]:
     s = system.lower()
     if s not in runtime.catalog.systems and runtime.catalog.systems:
         s = runtime.catalog.systems[0]
+    sc = "all" if scope == "all" else "session"
     return {
         "channel": runtime.catalog.channel,
         "meta": runtime.catalog.meta,
@@ -376,8 +377,10 @@ async def api_starmap(system: str = "stanton") -> dict[str, Any]:
         "system": s,
         "systems": runtime.catalog.systems,
         "source": runtime.catalog.source,
+        "overlay_scope": sc,
+        "active_session_id": runtime.recorder.active_session_id,
         "locations": runtime.catalog.get_system_locations(s),
-        "overlay": runtime.recorder.get_map_overlay_data(),
+        "overlay": runtime.recorder.get_map_overlay_data(scope=sc),
     }
 
 

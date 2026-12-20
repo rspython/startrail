@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 import time
 from pathlib import Path
@@ -120,6 +121,16 @@ _JURISDICTION_BODY_HINTS: dict[str, tuple[str, str]] = {
 }
 
 
+_OM_RE = re.compile(r"\bOM[-\s]?([1-6])\b", re.IGNORECASE)
+
+
+def _parse_om_label(name: str | None) -> str | None:
+    if not name:
+        return None
+    m = _OM_RE.search(name)
+    return f"OM-{m.group(1)}" if m else None
+
+
 class FlightRecorder:
     """Ingests 20 Hz telemetry frames and persists structured flight logs to SQLite."""
 
@@ -205,12 +216,18 @@ class FlightRecorder:
         self._qt_started_ms: int = 0
         self._qt_origin_uuid: str | None = None
         self._qt_origin_name: str = ""
+        self._qt_origin_om: str | None = None
+        self._qt_origin_body_uuid: str | None = None
         self._qt_dest_uuid: str | None = None
         self._qt_dest_name: str = ""
+        self._qt_dest_om: str | None = None
+        self._qt_dest_body_uuid: str | None = None
         self._qt_system: str = ""
         self._qt_start_dist_m: float = 0.0
         self._qt_last_rem_m: float = 0.0
         self._qt_ship: str = ""
+        self._current_om_label: str | None = None
+        self._current_om_body_uuid: str | None = None
 
         # Flight & dead-reckoning state
         self._was_landed: bool | None = None
@@ -350,6 +367,8 @@ class FlightRecorder:
         self._last_anchor_node = None
         self._jurisdiction_node = None
         self._qt_active = False
+        self._current_om_label = None
+        self._current_om_body_uuid = None
         self._respawn_pending = False
         self._was_landed = None
         self._last_uec = actor.get("uec_balance")
@@ -362,6 +381,7 @@ class FlightRecorder:
         self._flushed_uec = actor.get("uec_balance")
         self._last_sample_stationary = False
         self._last_flush_ms = now_ms
+        self._overlay_version += 1
         return self.active_session_id
 
     def start_new_session(self) -> None:
@@ -410,6 +430,8 @@ class FlightRecorder:
                 )
                 self.record_event("death", "Pilot KIA", self._current_loc_name, "critical", now_ms)
                 self._qt_active = False
+                self._current_om_label = None
+                self._current_om_body_uuid = None
                 self._dr_anchor_uuid = None
                 self._dr_body_uuid = None
                 self._live_track = []
@@ -420,6 +442,8 @@ class FlightRecorder:
             elif ev == "ACTOR_RESPAWN":
                 self.record_event("respawn", "Pilot Regenerated", self._current_loc_name, "info", now_ms)
                 self._qt_active = False
+                self._current_om_label = None
+                self._current_om_body_uuid = None
                 self._dr_anchor_uuid = None
                 self._dr_body_uuid = None
                 self._live_track = []
@@ -468,21 +492,54 @@ class FlightRecorder:
             if not self._qt_active:
                 self._qt_active = True
                 self._qt_started_ms = now_ms
-                # Never treat the Star (0,0,0) as a QT origin — use last real anchor or None (mid-jump/deep space)
+                # Engaging Quantum Travel ALWAYS ends surface dead-reckoning from the takeoff pad!
+                prev_body_uid = (
+                    self._current_om_body_uuid
+                    or self._dr_body_uuid
+                    or self._find_body_uuid(self._last_anchor_node or self._current_loc_node)
+                )
+                self._dr_anchor_uuid = None
+                self._dr_body_uuid = None
+                self._live_track = []
+                self._dr_x = 0.0
+                self._dr_y = 0.0
+
+                # Never treat the Star (0,0,0) as a QT origin — use last real anchor or OM or None
                 origin_node = self._last_anchor_node
                 self._qt_origin_uuid = origin_node["uuid"] if origin_node else None
-                self._qt_origin_name = origin_node["name"] if origin_node else "Deep Space"
+                self._qt_origin_name = (
+                    f"{origin_node['name']} {self._current_om_label}"
+                    if origin_node and self._current_om_label
+                    else (origin_node["name"] if origin_node else "Deep Space")
+                )
+                self._qt_origin_om = self._current_om_label
+                self._qt_origin_body_uuid = self._current_om_body_uuid or prev_body_uid
+                self._current_om_label = None
+                self._current_om_body_uuid = None
+
                 dest_name = dest_obj["display_name"] if dest_obj else "Unknown Destination"
                 sys_hint = (
                     (origin_node.get("system") if origin_node else None)
                     or self._current_system
                     or None
                 )
-                dest_node = self.catalog.match_name(dest_name, system_hint=sys_hint)
+                om_label = _parse_om_label(dest_name)
+                dest_node = None if om_label else self.catalog.match_name(dest_name, system_hint=sys_hint)
+                self._qt_dest_om = om_label
+                self._qt_dest_body_uuid = prev_body_uid if om_label else None
                 self._qt_dest_uuid = dest_node["uuid"] if dest_node else None
-                self._qt_dest_name = dest_node["name"] if dest_node else dest_name
+                if om_label and prev_body_uid:
+                    body_node = self.catalog.by_uuid.get(prev_body_uid)
+                    self._qt_dest_name = f"{body_node['name']} {om_label}" if body_node else om_label
+                else:
+                    self._qt_dest_name = dest_node["name"] if dest_node else dest_name
                 self._qt_system = (
                     (dest_node.get("system") if dest_node else None)
+                    or (
+                        self.catalog.by_uuid.get(prev_body_uid, {}).get("system")
+                        if prev_body_uid
+                        else None
+                    )
                     or (sys_hint or "stanton")
                 )
                 self._qt_start_dist_m = rem
@@ -547,13 +604,25 @@ class FlightRecorder:
                 )
                 self._dirty = True
                 self._overlay_version += 1
+            # Arriving at an Orbital Marker (OM-1..OM-6): park anchor in planet orbit, NEVER snap back to takeoff pad!
+            if self._qt_dest_om and self._qt_dest_body_uuid:
+                body_node = self.catalog.by_uuid.get(self._qt_dest_body_uuid)
+                self._current_om_label = self._qt_dest_om
+                self._current_om_body_uuid = self._qt_dest_body_uuid
+                if body_node and body_node.get("type") != "Star":
+                    self._last_anchor_node = body_node
+                    self._jurisdiction_node = None
             # Anchor at QT destination if we arrived close so dropping to system-only hierarchy never puts us in the sun
-            if self._qt_dest_uuid and self._qt_last_rem_m < 5_000_000.0:
+            elif self._qt_dest_uuid and self._qt_last_rem_m < 5_000_000.0:
                 dest_node = self.catalog.by_uuid.get(self._qt_dest_uuid)
                 if dest_node and dest_node.get("type") != "Star":
                     self._last_anchor_node = dest_node
                     self._jurisdiction_node = None
             self._qt_active = False
+            self._qt_dest_om = None
+            self._qt_dest_body_uuid = None
+            self._qt_origin_om = None
+            self._qt_origin_body_uuid = None
 
         # 3. Sub-light flight distance, landing/takeoff & dead-reckoning samples
         if vehicle:
@@ -645,7 +714,14 @@ class FlightRecorder:
                     )
                 )
                 self._dirty = True
-                if qt_state != "TRAVELING" and vehicle.get("radar_altitude") is not None and anchor_uid:
+                if (
+                    qt_state != "TRAVELING"
+                    and self._dr_anchor_uuid
+                    and (
+                        vehicle.get("radar_altitude") is not None
+                        or (vehicle.get("altitude") is not None and float(vehicle["altitude"]) < 25_000.0)
+                    )
+                ):
                     self._live_track.append(
                         {
                             "ts_ms": now_ms,
@@ -711,10 +787,23 @@ class FlightRecorder:
             if self._last_anchor_node and self._last_anchor_node.get("system") == effective_system
             else None
         )
-        if self._qt_active and self._qt_dest_uuid:
+        if self._qt_active and self._qt_dest_om and self._qt_dest_body_uuid:
+            position_fix = "qt_orbital"
+            loc_uuid = self._qt_dest_body_uuid
+            loc_label = self._qt_dest_name or self._qt_dest_om
+        elif self._qt_active and self._qt_dest_uuid:
             position_fix = "qt_interpolated" if self._qt_origin_uuid else "qt_inbound"
             loc_uuid = anchor["uuid"] if anchor else None
             loc_label = self._current_loc_name or "Quantum Travel"
+        elif self._qt_active:
+            position_fix = "qt_unknown_dest"
+            loc_uuid = anchor["uuid"] if anchor else None
+            loc_label = self._qt_dest_name or "Quantum Travel"
+        elif self._current_om_label and self._current_om_body_uuid:
+            position_fix = "orbital_marker"
+            loc_uuid = self._current_om_body_uuid
+            body_node = self.catalog.by_uuid.get(self._current_om_body_uuid)
+            loc_label = f"{body_node['name']} {self._current_om_label}" if body_node else self._current_om_label
         elif self._dr_anchor_uuid:
             position_fix = "dead_reckoning"
             loc_uuid = self._dr_anchor_uuid
@@ -744,7 +833,13 @@ class FlightRecorder:
             "system": effective_system,
             "qt_active": self._qt_active,
             "qt_origin_uuid": self._qt_origin_uuid,
+            "qt_origin_om": self._qt_origin_om if self._qt_active else None,
+            "qt_origin_body_uuid": self._qt_origin_body_uuid if self._qt_active else None,
             "qt_dest_uuid": self._qt_dest_uuid,
+            "qt_dest_om": self._qt_dest_om if self._qt_active else None,
+            "qt_dest_body_uuid": self._qt_dest_body_uuid if self._qt_active else None,
+            "om_label": self._current_om_label,
+            "om_body_uuid": self._current_om_body_uuid,
             "qt_progress": qt_progress,
             "qt_remaining_m": self._qt_last_rem_m if self._qt_active else None,
             "dr_anchor_uuid": self._dr_anchor_uuid,
@@ -855,6 +950,10 @@ class FlightRecorder:
             self._last_anchor_node = node
             self._jurisdiction_node = None
             self._respawn_pending = False
+            # Clear orbital marker hold once we enter a different body/station/outpost
+            if node["uuid"] != self._current_om_body_uuid:
+                self._current_om_label = None
+                self._current_om_body_uuid = None
 
             # Reset local dead-reckoning origin whenever arriving at a new planetary POI/outpost
             if node["uuid"] != prev_uid:
@@ -903,50 +1002,100 @@ class FlightRecorder:
 
     # ── Read Queries for REST API ──────────────────────────────────────────
 
-    def get_map_overlay_data(self, channel: str | None = None) -> dict[str, Any]:
-        """Return visited location counts + aggregated quantum jump arcs for the active environment."""
+    def get_map_overlay_data(
+        self,
+        channel: str | None = None,
+        scope: str = "session",
+    ) -> dict[str, Any]:
+        """Return visited locations, quantum arcs & planetary tracks for current session or all time."""
         self.flush(force_session=False)
         ch = (channel or self.catalog.channel or "live").lower()
-        visits = self.conn.execute(
-            """
-            SELECT lv.location_uuid, lv.location_name, lv.system_name,
-                   COUNT(*) AS visit_count, MAX(lv.entered_at_ms) AS last_visit_ms
-            FROM location_visits lv
-            JOIN sessions s ON s.id = lv.session_id
-            WHERE lv.location_uuid IS NOT NULL AND s.channel = ?
-            GROUP BY lv.location_uuid
-            """,
-            (ch,),
-        ).fetchall()
+        sc = "all" if scope == "all" else "session"
 
-        jumps = self.conn.execute(
-            """
-            SELECT qj.origin_uuid, qj.origin_name, qj.dest_uuid, qj.dest_name, qj.system_name,
-                   COUNT(*) AS count, SUM(qj.distance_m) AS total_distance_m,
-                   MAX(qj.ended_at_ms) AS last_jump_ms
-            FROM quantum_jumps qj
-            JOIN sessions s ON s.id = qj.session_id
-            WHERE qj.origin_uuid IS NOT NULL AND qj.dest_uuid IS NOT NULL AND s.channel = ?
-            GROUP BY qj.origin_uuid, qj.dest_uuid
-            ORDER BY last_jump_ms DESC
-            """,
-            (ch,),
-        ).fetchall()
+        if sc == "session":
+            sid = self.active_session_id
+            if sid is None:
+                return {"visited": [], "arcs": [], "tracks": [], "scope": "session", "session_id": None}
+            visits = self.conn.execute(
+                """
+                SELECT lv.location_uuid, lv.location_name, lv.system_name,
+                       COUNT(*) AS visit_count, MAX(lv.entered_at_ms) AS last_visit_ms
+                FROM location_visits lv
+                WHERE lv.location_uuid IS NOT NULL AND lv.session_id = ?
+                GROUP BY lv.location_uuid
+                """,
+                (sid,),
+            ).fetchall()
 
-        # Reconstruct recent planetary aviation flight tracks anchored to bodies/outposts
-        sample_rows = self.conn.execute(
-            """
-            SELECT fs.session_id, fs.ts_ms, fs.anchor_uuid, fs.body_uuid, fs.system_name,
-                   fs.location_name, fs.ship_name, fs.dx_m, fs.dy_m, fs.altitude,
-                   fs.radar_altitude, fs.speed, fs.heading
-            FROM flight_samples fs
-            JOIN sessions s ON s.id = fs.session_id
-            WHERE fs.anchor_uuid IS NOT NULL AND fs.radar_altitude IS NOT NULL AND s.channel = ?
-            ORDER BY fs.id DESC
-            LIMIT 1200
-            """,
-            (ch,),
-        ).fetchall()
+            jumps = self.conn.execute(
+                """
+                SELECT qj.origin_uuid, qj.origin_name, qj.dest_uuid, qj.dest_name, qj.system_name,
+                       COUNT(*) AS count, SUM(qj.distance_m) AS total_distance_m,
+                       MAX(qj.ended_at_ms) AS last_jump_ms
+                FROM quantum_jumps qj
+                WHERE qj.origin_uuid IS NOT NULL AND qj.dest_uuid IS NOT NULL AND qj.session_id = ?
+                GROUP BY qj.origin_uuid, qj.dest_uuid
+                ORDER BY last_jump_ms DESC
+                """,
+                (sid,),
+            ).fetchall()
+
+            sample_rows = self.conn.execute(
+                """
+                SELECT fs.session_id, fs.ts_ms, fs.anchor_uuid, fs.body_uuid, fs.system_name,
+                       fs.location_name, fs.ship_name, fs.dx_m, fs.dy_m, fs.altitude,
+                       fs.radar_altitude, fs.speed, fs.heading
+                FROM flight_samples fs
+                WHERE fs.anchor_uuid IS NOT NULL
+                  AND (fs.radar_altitude IS NOT NULL OR (fs.altitude IS NOT NULL AND fs.altitude < 25000))
+                  AND fs.session_id = ?
+                ORDER BY fs.id DESC
+                LIMIT 1200
+                """,
+                (sid,),
+            ).fetchall()
+        else:
+            visits = self.conn.execute(
+                """
+                SELECT lv.location_uuid, lv.location_name, lv.system_name,
+                       COUNT(*) AS visit_count, MAX(lv.entered_at_ms) AS last_visit_ms
+                FROM location_visits lv
+                JOIN sessions s ON s.id = lv.session_id
+                WHERE lv.location_uuid IS NOT NULL AND s.channel = ?
+                GROUP BY lv.location_uuid
+                """,
+                (ch,),
+            ).fetchall()
+
+            jumps = self.conn.execute(
+                """
+                SELECT qj.origin_uuid, qj.origin_name, qj.dest_uuid, qj.dest_name, qj.system_name,
+                       COUNT(*) AS count, SUM(qj.distance_m) AS total_distance_m,
+                       MAX(qj.ended_at_ms) AS last_jump_ms
+                FROM quantum_jumps qj
+                JOIN sessions s ON s.id = qj.session_id
+                WHERE qj.origin_uuid IS NOT NULL AND qj.dest_uuid IS NOT NULL AND s.channel = ?
+                GROUP BY qj.origin_uuid, qj.dest_uuid
+                ORDER BY last_jump_ms DESC
+                """,
+                (ch,),
+            ).fetchall()
+
+            sample_rows = self.conn.execute(
+                """
+                SELECT fs.session_id, fs.ts_ms, fs.anchor_uuid, fs.body_uuid, fs.system_name,
+                       fs.location_name, fs.ship_name, fs.dx_m, fs.dy_m, fs.altitude,
+                       fs.radar_altitude, fs.speed, fs.heading
+                FROM flight_samples fs
+                JOIN sessions s ON s.id = fs.session_id
+                WHERE fs.anchor_uuid IS NOT NULL
+                  AND (fs.radar_altitude IS NOT NULL OR (fs.altitude IS NOT NULL AND fs.altitude < 25000))
+                  AND s.channel = ?
+                ORDER BY fs.id DESC
+                LIMIT 1200
+                """,
+                (ch,),
+            ).fetchall()
 
         tracks_by_key: dict[tuple[int, str], dict[str, Any]] = {}
         for r in reversed(sample_rows):
@@ -981,6 +1130,8 @@ class FlightRecorder:
             "visited": [dict(r) for r in visits],
             "arcs": [dict(r) for r in jumps],
             "tracks": tracks[-20:],
+            "scope": sc,
+            "session_id": self.active_session_id if sc == "session" else None,
         }
 
     def count_sessions_by_scope(self, channel: str | None = None) -> dict[str, Any]:
@@ -1247,7 +1398,7 @@ class FlightRecorder:
         return {
             "exported_at_ms": int(time.time() * 1000),
             "sessions": self.list_sessions(limit=500, scope="all_envs"),
-            "map_overlay": self.get_map_overlay_data(),
+            "map_overlay": self.get_map_overlay_data(scope="all"),
             "passport": self.get_passport(),
         }
 

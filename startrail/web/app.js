@@ -14,6 +14,7 @@ let scenarios = [];
 let messageCatalog = [];
 let currentSystem = "stanton";
 let currentChannel = "live";
+let mapOverlayScope = "session"; // "session" | "all"
 let logbookScope = "current"; // "current" | "historic"
 let lastPlayerSystem = null;
 let systemLocations = [];
@@ -216,7 +217,9 @@ async function loadStarmap(system) {
   loadingSystemName = system;
   loadingSystemPromise = (async () => {
     try {
-      const data = await apiJson(`/api/starmap?system=${encodeURIComponent(system)}`);
+      const data = await apiJson(
+        `/api/starmap?system=${encodeURIComponent(system)}&scope=${encodeURIComponent(mapOverlayScope)}`
+      );
       if (currentSystem !== system) return;
       updateChannelBadges(data.channel, data.meta);
       systemLocations = data.locations || [];
@@ -278,7 +281,8 @@ function renderArcsList(arcs, tracks, system) {
   $("map-arc-count").textContent = String(filteredArcs.length + filteredTracks.length);
   const el = $("map-arcs-list");
   if (!filteredArcs.length && !filteredTracks.length) {
-    el.innerHTML = `<div class="soft-copy" style="padding:10px 4px;">No Quantum legs or planetary tracks logged in ${system.toUpperCase()} yet.</div>`;
+    const scopeHint = mapOverlayScope === "session" ? "in this session yet" : `in ${system.toUpperCase()} yet`;
+    el.innerHTML = `<div class="soft-copy" style="padding:10px 4px;">No Quantum legs or planetary tracks logged ${scopeHint}.</div>`;
     return;
   }
 
@@ -874,7 +878,9 @@ function applyTelemetryFrame(frame, mapMeta) {
     if (activeView === "starmap" && !document.hidden && ovVer !== lastOverlayVersion && now - lastOverlaySync > 2500) {
       lastOverlaySync = now;
       lastOverlayVersion = ovVer;
-      apiJson(`/api/starmap?system=${encodeURIComponent(currentSystem)}`)
+      apiJson(
+        `/api/starmap?system=${encodeURIComponent(currentSystem)}&scope=${encodeURIComponent(mapOverlayScope)}`
+      )
         .then((d) => {
           starmap.setOverlay(d.overlay);
           renderArcsList(d.overlay?.arcs || [], d.overlay?.tracks || [], d.system);
@@ -1226,6 +1232,21 @@ async function init() {
         starmap.setFollowShip(false);
       }
       loadStarmap(btn.dataset.system);
+    };
+  });
+  document.querySelectorAll("#map-scope-switcher .dock-btn").forEach((btn) => {
+    btn.onclick = async () => {
+      const next = btn.dataset.mapScope === "all" ? "all" : "session";
+      if (next === mapOverlayScope) return;
+      mapOverlayScope = next;
+      document.querySelectorAll("#map-scope-switcher .dock-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.mapScope === mapOverlayScope);
+      });
+      const d = await apiJson(
+        `/api/starmap?system=${encodeURIComponent(currentSystem)}&scope=${encodeURIComponent(mapOverlayScope)}`
+      );
+      starmap.setOverlay(d.overlay);
+      renderArcsList(d.overlay?.arcs || [], d.overlay?.tracks || [], d.system);
     };
   });
   document.querySelectorAll("[data-layer]").forEach((btn) => {

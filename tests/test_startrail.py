@@ -460,3 +460,131 @@ def test_logbook_env_version_separation_and_passport_aging(tmp_path: Path) -> No
     assert lor_ptu["visited"] is False
     assert lor_ptu["vibrancy"] == "uncharted"
     rec.close()
+
+
+def test_hurston_om_jump_does_not_snap_back_to_takeoff_and_radar_alt_filtering(tmp_path: Path) -> None:
+    # Verify protobuf airborne radar_altitude=0.0 at 25km MSL is treated as None (not 0m AGL!)
+    resp = api_pb2.TelemetryStreamResponse(
+        header=types_pb2.FrameHeader(sequence=10, game_time_unix_ms=1700000000000),
+        vehicle=types_pb2.VehicleFrame(
+            state=types_pb2.VehicleState(
+                name="RSI Zeus Mk II ES",
+                flight=types_pb2.VehicleFlight(
+                    state=types_pb2.VehicleFlightState(is_landed=False),
+                    instruments=types_pb2.VehicleFlightInstruments(
+                        altitude=25_000.0,
+                        radar_altitude=0.0,
+                        speed=220.0,
+                    ),
+                ),
+            )
+        ),
+    )
+    frame = proto_to_frame(resp, source="live")
+    assert frame["vehicle"]["altitude"] == 25_000.0
+    assert frame["vehicle"]["radar_altitude"] is None
+
+    # Simulate: takeoff from Lorville (Hurston) -> climb -> QT to OM-1 -> arrive at OM-1 -> QT to Area18
+    catalog = StarmapCatalog(channel="live")
+    rec = FlightRecorder(catalog, db_path=tmp_path / "om_test.db")
+    base_ms = 1_761_000_000_000
+    hurston = catalog.match_name("Hurston", system_hint="stanton")
+    assert hurston is not None
+
+    # 1. Start on Lorville surface (sets dr_anchor_uuid = Lorville)
+    m_surf = rec.ingest(
+        {
+            "source": "live",
+            "timestamp_ms": base_ms,
+            "actor": {
+                "player_name": "Pilot",
+                "location": {
+                    "hierarchy": [
+                        {"id": "stanton", "display_name": "Stanton"},
+                        {"id": "hurston", "display_name": "Hurston"},
+                        {"id": "lorville", "display_name": "Lorville"},
+                    ],
+                    "jurisdiction": "Hurston Dynamics",
+                    "armistice_zone": True,
+                },
+            },
+            "vehicle": {"name": "Zeus ES", "speed": 60.0, "altitude": 800.0, "radar_altitude": 120.0, "heading": 90.0},
+            "events": [],
+        }
+    )
+    assert m_surf["position_fix"] == "dead_reckoning"
+    assert m_surf["dr_anchor_uuid"] is not None
+
+    # 2. Climb & engage QT to OM-1 around Hurston -> MUST clear takeoff dead-reckoning & track OM-1!
+    m_qt_om = rec.ingest(
+        {
+            "source": "live",
+            "timestamp_ms": base_ms + 4000,
+            "actor": {
+                "player_name": "Pilot",
+                "location": {
+                    "hierarchy": [
+                        {"id": "stanton", "display_name": "Stanton"},
+                        {"id": "hurston", "display_name": "Hurston"},
+                    ],
+                    "jurisdiction": "Hurston Dynamics",
+                    "armistice_zone": False,
+                },
+            },
+            "vehicle": {
+                "name": "Zeus ES",
+                "speed": 0.0,
+                "altitude": 45_000.0,
+                "radar_altitude": None,
+                "quantum": {
+                    "state": "TRAVELING",
+                    "destination": {"id": "om_1", "display_name": "OM-1"},
+                    "remaining_distance_m": 1_200_000.0,
+                },
+            },
+            "events": [],
+        }
+    )
+    assert m_qt_om["position_fix"] == "qt_orbital"
+    assert m_qt_om["dr_anchor_uuid"] is None
+    assert m_qt_om["qt_dest_om"] == "OM-1"
+    assert m_qt_om["qt_dest_body_uuid"] == hurston["uuid"]
+
+    # 3. Drop out at OM-1 in Hurston orbit -> MUST hold at OM-1 (NOT snap back to Lorville takeoff!)
+    m_at_om = rec.ingest(
+        {
+            "source": "live",
+            "timestamp_ms": base_ms + 8000,
+            "actor": {
+                "player_name": "Pilot",
+                "location": {
+                    "hierarchy": [
+                        {"id": "stanton", "display_name": "Stanton"},
+                        {"id": "hurston", "display_name": "Hurston"},
+                    ],
+                    "jurisdiction": "Hurston Dynamics",
+                    "armistice_zone": False,
+                },
+            },
+            "vehicle": {
+                "name": "Zeus ES",
+                "speed": 0.0,
+                "altitude": 420_000.0,
+                "radar_altitude": None,
+                "quantum": {"state": "COOLDOWN", "destination": None},
+            },
+            "events": [],
+        }
+    )
+    assert m_at_om["position_fix"] == "orbital_marker"
+    assert m_at_om["om_label"] == "OM-1"
+    assert m_at_om["om_body_uuid"] == hurston["uuid"]
+    assert m_at_om["dr_anchor_uuid"] is None
+
+    # 4. Verify Starmap overlay 'session' (default) vs 'all' time scoping
+    ov_before = rec.get_map_overlay_data(scope="session")
+    assert len(ov_before["visited"]) >= 1
+    rec.start_new_session()
+    assert rec.get_map_overlay_data(scope="session")["visited"] == []
+    assert len(rec.get_map_overlay_data(scope="all")["visited"]) >= 1
+    rec.close()
