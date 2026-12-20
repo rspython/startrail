@@ -855,8 +855,8 @@ export class StarmapCanvas {
         if (mpp < 1.8e7 || isVisited || isSelected) visible.push(loc);
       } else if (this.layers.pois && (t === "Outpost" || t === "PointOfInterest")) {
         if (loc.hidden && !isVisited && !isSelected) continue;
-        const isPtuHighlight = loc.data_source === "uex-ptu";
-        if (mpp < 3.5e5 || (isPtuHighlight && mpp < 3.5e6) || (isVisited && mpp < 8e6) || isSelected) {
+        const isUexHighlight = (loc.data_source || "").startsWith("uex");
+        if (mpp < 3.5e5 || (isUexHighlight && mpp < 3.5e6) || (isVisited && mpp < 8e6) || isSelected) {
           visible.push(loc);
         }
       }
@@ -1432,7 +1432,7 @@ export class StarmapCanvas {
       ctx.fill();
     } else if (t !== "Star") {
       // Surface outpost diamond/pin marker
-      ctx.fillStyle = visit ? "#F4B860" : loc.data_source === "uex-ptu" ? "#52C8FF" : "rgba(165, 200, 228, 0.85)";
+      ctx.fillStyle = visit ? "#F4B860" : (loc.data_source || "").startsWith("uex") ? "#52C8FF" : "rgba(165, 200, 228, 0.85)";
       ctx.beginPath();
       ctx.arc(p.sx, p.sy, r, 0, Math.PI * 2);
       ctx.fill();
@@ -1469,7 +1469,7 @@ export class StarmapCanvas {
       isHovered ||
       (t === "Moon" && this.cam.mpp < 1.8e7) ||
       ((t === "LandingZone" || t === "Manmade" || t === "Manmade_VisibleOnInteraction") && this.cam.mpp < 6.5e7) ||
-      (loc.data_source === "uex-ptu" && this.cam.mpp < 3.5e6) ||
+      ((loc.data_source || "").startsWith("uex") && this.cam.mpp < 3.5e6) ||
       this.cam.mpp < 2.2e5;
 
     if (showLabel) {

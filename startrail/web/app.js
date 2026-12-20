@@ -27,6 +27,8 @@ let lastOverlayVersion = -1;
 let lastRecenterSeq = 0;
 let loadingSystemPromise = null;
 let loadingSystemName = null;
+let pendingVersionPrompt = null;
+let dismissedVersionKey = null;
 let activeWs = null;
 let wsReconnectTimer = null;
 
@@ -928,16 +930,25 @@ function renderVersionAlignment(v) {
   const live = loc.live || {};
   const ptu = loc.ptu || {};
 
-  $("ver-live-val").innerHTML = `${live.game_version || "Not synced"} <span class="${live.aligned ? "text-mint" : "text-gold"}">${live.aligned ? "· ALIGNED" : "· UPDATE"}</span>`;
-  $("ver-live-sub").textContent = `Upstream LIVE: ${up.live_version || "?"} (${up.wiki_live_build || "Wiki"}) · ${live.count || 0} nodes`;
+  $("ver-live-val").innerHTML = `${live.game_version || "Not synced"} <span class="${live.aligned ? "text-mint" : "text-gold"}">${live.aligned ? "· ALIGNED" : "· UPDATE AVAILABLE"}</span>`;
+  const liveWikiNote = up.wiki_live_behind
+    ? `Wiki DataForge still at ${up.wiki_live_build || "?"} + ${live.ptu_additions || 0} UEX ${up.live_version} nodes`
+    : `${up.wiki_live_build || "Wiki DataForge"}`;
+  $("ver-live-sub").textContent = `Upstream LIVE: ${up.live_version || "?"} · ${live.count || 0} nodes · ${liveWikiNote}`;
 
-  $("ver-ptu-val").innerHTML = `${ptu.game_version || "Not synced"} <span class="${ptu.aligned ? "text-mint" : "text-gold"}">${ptu.aligned ? "· ALIGNED" : "· UPDATE"}</span>`;
-  const ptuNote = ptu.is_custom_import
-    ? "Custom local Data.p4k import"
-    : up.wiki_has_ptu_positions
-      ? `Exact Wiki PTU dump (${up.wiki_ptu_build})`
-      : `Wiki base + ${ptu.ptu_additions || 0} UEX PTU nodes (import PTU JSON for exact surface XYZ)`;
-  $("ver-ptu-sub").textContent = `Upstream PTU: ${up.ptu_version || "None"} · ${ptu.count || 0} nodes · ${ptuNote}`;
+  const ptuActive = Boolean(up.ptu_active);
+  if (!ptuActive) {
+    $("ver-ptu-val").innerHTML = `None active <span class="soft-copy">· IDLE</span>`;
+    $("ver-ptu-sub").textContent = `No PTU currently live upstream (cached PTU catalog: ${ptu.count || 0} nodes)`;
+  } else {
+    $("ver-ptu-val").innerHTML = `${ptu.game_version || "Not synced"} <span class="${ptu.aligned ? "text-mint" : "text-gold"}">${ptu.aligned ? "· ALIGNED" : "· UPDATE AVAILABLE"}</span>`;
+    const ptuNote = ptu.is_custom_import
+      ? "Custom local Data.p4k import"
+      : up.wiki_has_ptu_positions
+        ? `Exact Wiki PTU dump (${up.wiki_ptu_build})`
+        : `Wiki base + ${ptu.ptu_additions || 0} UEX PTU nodes (import PTU JSON for exact surface XYZ)`;
+    $("ver-ptu-sub").textContent = `Upstream PTU: ${up.ptu_version} · ${ptu.count || 0} nodes · ${ptuNote}`;
+  }
 
   $("setup-catalog-count").textContent = `ACTIVE: ${(loc.active_channel || "live").toUpperCase()}`;
 }
@@ -946,9 +957,64 @@ async function loadVersionAlignment() {
   try {
     const v = await apiJson("/api/starmap/versions");
     renderVersionAlignment(v);
+    maybePromptVersionUpdate(v);
   } catch (err) {
     $("setup-action-msg").textContent = `Version check offline: ${err.message}`;
   }
+}
+
+function maybePromptVersionUpdate(v) {
+  if (!v) return;
+  const up = v.upstream || {};
+  const loc = v.local || {};
+  const live = loc.live || {};
+  const ptu = loc.ptu || {};
+  const activeCh = (loc.active_channel || currentChannel || "live").toLowerCase();
+
+  let targetCh = null;
+  let targetVer = "";
+  let localVer = "";
+
+  // Prioritize the active channel if it needs a sync; otherwise notify if LIVE has a new patch
+  if (activeCh === "ptu" && up.ptu_active && !ptu.aligned) {
+    targetCh = "ptu";
+    targetVer = up.ptu_version || "PTU";
+    localVer = ptu.game_version || "Not synced";
+  } else if (up.live_version && !live.aligned) {
+    targetCh = "live";
+    targetVer = up.live_version;
+    localVer = live.game_version || "Not synced";
+  } else if (up.ptu_active && !ptu.aligned) {
+    targetCh = "ptu";
+    targetVer = up.ptu_version || "PTU";
+    localVer = ptu.game_version || "Not synced";
+  }
+
+  const promptEl = $("version-update-prompt");
+  if (!promptEl) return;
+  if (!targetCh) {
+    promptEl.classList.add("hidden");
+    pendingVersionPrompt = null;
+    return;
+  }
+
+  const key = `${targetCh}:${targetVer}:${up.wiki_live_build || ""}`;
+  if (dismissedVersionKey === key) return;
+
+  pendingVersionPrompt = { channel: targetCh, version: targetVer, key };
+  const label = targetCh.toUpperCase();
+  const isDataForgeUpgrade =
+    targetCh === "live" && !up.wiki_live_behind && (live.major_version || "") === targetVer;
+  $("vu-title").textContent = isDataForgeUpgrade
+    ? `Exact ${label} v${targetVer} DataForge ready`
+    : `${label} updated to v${targetVer}`;
+  $("vu-detail").textContent = isDataForgeUpgrade
+    ? `Wiki published exact 3D coordinates (${up.wiki_live_build}). Sync ${label} starmap data now?`
+    : `Your local ${label} starmap is ${localVer}. Would you like to sync ${label} starmap data now?`;
+  const syncBtn = $("btn-vu-sync");
+  syncBtn.disabled = false;
+  syncBtn.textContent = "Yes, Sync Data";
+  promptEl.classList.remove("hidden");
 }
 
 // ── SETUP VIEW ─────────────────────────────────────────────────────────────
@@ -1017,6 +1083,15 @@ function connectWebSocket() {
       applyConnectionStatus(msg.connection);
       if (msg.frame) applyTelemetryFrame(msg.frame, msg.map_meta);
       if (msg.recent_alerts?.length) prependCoPilotLog(msg.recent_alerts);
+      if (msg.version_check) {
+        renderVersionAlignment(msg.version_check);
+        maybePromptVersionUpdate(msg.version_check);
+      }
+    } else if (msg.type === "version_update") {
+      if (msg.versions) {
+        renderVersionAlignment(msg.versions);
+        maybePromptVersionUpdate(msg.versions);
+      }
     } else if (msg.type === "status") {
       applyConnectionStatus(msg.connection);
     } else if (msg.type === "telemetry") {
@@ -1063,6 +1138,10 @@ async function init() {
   });
 
   const armBtn = $("btn-audio-arm");
+  // Armed by default: claim audio ownership silently and unlock Web Audio on load / first gesture
+  audio.arm(true, { silent: true });
+  armBtn.classList.toggle("armed", audio.armed);
+  $("audio-arm-label").textContent = audio.armed ? "Voice Armed" : "Arm Voice";
   armBtn.onclick = () => {
     const armed = audio.arm(!audio.armed);
     armBtn.classList.toggle("armed", armed);
@@ -1073,6 +1152,45 @@ async function init() {
     armBtn.classList.remove("armed");
     $("audio-arm-label").textContent = "Arm Voice";
   };
+
+  // Startup version update prompt actions
+  const vuSyncBtn = $("btn-vu-sync");
+  const vuDismissBtn = $("btn-vu-dismiss");
+  if (vuDismissBtn) {
+    vuDismissBtn.onclick = () => {
+      if (pendingVersionPrompt) dismissedVersionKey = pendingVersionPrompt.key;
+      $("version-update-prompt")?.classList.add("hidden");
+    };
+  }
+  if (vuSyncBtn) {
+    vuSyncBtn.onclick = async () => {
+      if (!pendingVersionPrompt) return;
+      const targetCh = pendingVersionPrompt.channel;
+      vuSyncBtn.disabled = true;
+      vuSyncBtn.textContent = `Syncing ${targetCh.toUpperCase()}…`;
+      try {
+        const res = await apiJson(`/api/starmap/refresh?channel=${encodeURIComponent(targetCh)}`, {
+          method: "POST",
+        });
+        renderVersionAlignment(res.versions);
+        $("version-update-prompt")?.classList.add("hidden");
+        pendingVersionPrompt = null;
+        await loadStarmap(currentSystem);
+        if (activeView === "logbook") loadSessions();
+        if (activeView === "passport") loadPassport();
+        const newVer = res.versions?.local?.[targetCh]?.game_version || targetCh.toUpperCase();
+        showAlertToast({
+          severity: "info",
+          badge: "STARMAP SYNCED",
+          text: `${targetCh.toUpperCase()} catalog updated to ${newVer}`,
+        });
+      } catch (err) {
+        vuSyncBtn.disabled = false;
+        vuSyncBtn.textContent = "Retry Sync";
+        $("vu-detail").textContent = `Sync failed: ${err.message}`;
+      }
+    };
+  }
 
   audio.onVoicesChanged(() => populateVoices());
 

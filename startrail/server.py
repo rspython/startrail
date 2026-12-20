@@ -45,8 +45,10 @@ class RuntimeState:
         self.recent_alerts: list[dict[str, Any]] = []
         self.clients: set[WebSocket] = set()
         self.audio_owner: WebSocket | None = None
+        self.startup_version_info: dict[str, Any] | None = None
         self._stop_worker: asyncio.Event | None = None
         self._worker_task: asyncio.Task | None = None
+        self._version_task: asyncio.Task | None = None
 
     async def broadcast(self, payload: dict[str, Any]) -> None:
         if not self.clients:
@@ -105,6 +107,20 @@ class RuntimeState:
                 }
             )
         )
+
+    async def run_startup_version_check(self) -> None:
+        """Check upstream LIVE/PTU versions on service startup and notify UI if data is out of date."""
+        try:
+            info = await self.catalog.check_upstream_versions()
+            self.startup_version_info = info
+            up = info.get("upstream") or {}
+            loc = info.get("local") or {}
+            live_needs = bool(up.get("live_version") and not (loc.get("live") or {}).get("aligned"))
+            ptu_needs = bool(up.get("ptu_active") and not (loc.get("ptu") or {}).get("aligned"))
+            if live_needs or ptu_needs:
+                await self.broadcast({"type": "version_update", "versions": info})
+        except Exception:
+            pass
 
     async def start_worker(self) -> None:
         await self.stop_worker()
@@ -189,9 +205,12 @@ runtime = RuntimeState()
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await runtime.start_worker()
+    runtime._version_task = asyncio.create_task(runtime.run_startup_version_check())
     try:
         yield
     finally:
+        if runtime._version_task and not runtime._version_task.done():
+            runtime._version_task.cancel()
         await runtime.stop_worker()
         runtime.recorder.close()
 
@@ -364,7 +383,9 @@ async def api_starmap(system: str = "stanton") -> dict[str, Any]:
 
 @app.get("/api/starmap/versions")
 async def api_starmap_versions() -> dict[str, Any]:
-    return await runtime.catalog.check_upstream_versions()
+    info = await runtime.catalog.check_upstream_versions()
+    runtime.startup_version_info = info
+    return info
 
 
 @app.post("/api/starmap/channel")
@@ -392,6 +413,7 @@ async def api_starmap_refresh(channel: str | None = None) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Channel must be 'live' or 'ptu'")
     try:
         info = await runtime.catalog.refresh_channel(target)
+        runtime.startup_version_info = info
         return {"ok": True, "channel": target, "versions": info}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Failed to refresh {target.upper()} catalog: {exc}")
@@ -482,6 +504,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 "frame": runtime.latest_frame,
                 "map_meta": runtime.latest_map_meta,
                 "recent_alerts": runtime.recent_alerts[:12],
+                "version_check": runtime.startup_version_info,
             }
         )
         while True:

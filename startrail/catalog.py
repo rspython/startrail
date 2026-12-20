@@ -106,6 +106,14 @@ def extract_major_version(raw: str | None) -> str:
     return m.group(1) if m else ""
 
 
+def _version_tuple(raw: str | None) -> tuple[int, ...]:
+    """Convert a version string like '5.0.0-LIVE' into a comparable int tuple (5, 0, 0)."""
+    mv = extract_major_version(raw)
+    if not mv:
+        return ()
+    return tuple(int(p) for p in mv.split("."))
+
+
 def _normalize_wiki_locations(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
     cleaned: list[dict[str, Any]] = []
     for x in raw:
@@ -325,7 +333,7 @@ class StarmapCatalog:
                     if loc["name"].startswith("Comm Array "):
                         continue
                     items.append(loc)
-                elif loc.get("data_source") == "uex-ptu":
+                elif (loc.get("data_source") or "").startswith("uex"):
                     items.append(loc)
             items.sort(
                 key=lambda x: (
@@ -378,34 +386,55 @@ class StarmapCatalog:
         live_summary = self.get_channel_summary("live")
         ptu_summary = self.get_channel_summary("ptu")
 
+        uex_live_major = extract_major_version(uex_live)
+        wiki_live_major = extract_major_version(wiki_live_code)
+        wiki_live_behind = bool(
+            uex_live_major and _version_tuple(uex_live_major) > _version_tuple(wiki_live_major)
+        )
+        target_live_major = (
+            uex_live_major if wiki_live_behind else (wiki_live_major or uex_live_major)
+        )
+
+        ptu_active = bool(uex_ptu or wiki_ptu_code)
+        target_ptu_major = extract_major_version(uex_ptu or wiki_ptu_code) if ptu_active else ""
+
+        local_live_major = extract_major_version(live_summary.get("game_version"))
+        local_ptu_major = extract_major_version(ptu_summary.get("game_version"))
+
+        # LIVE is aligned ONLY when local major version matches the newest upstream LIVE version
+        # (and if Wiki already published that major build, also matches the latest Wiki DataForge build)
         live_aligned = bool(
             live_summary["available"]
-            and (
-                (wiki_live_code and live_summary.get("wiki_build") == wiki_live_code)
-                or (uex_live and uex_live in live_summary.get("game_version", ""))
-            )
+            and target_live_major
+            and local_live_major == target_live_major
+            and (wiki_live_behind or not wiki_live_code or live_summary.get("wiki_build") == wiki_live_code)
         )
-        ptu_aligned = bool(
-            ptu_summary["available"]
-            and (
-                (wiki_ptu_code and ptu_summary.get("wiki_build") == wiki_ptu_code)
-                or (uex_ptu and uex_ptu in ptu_summary.get("game_version", ""))
+
+        if not ptu_active:
+            ptu_aligned = True
+        else:
+            ptu_aligned = bool(
+                ptu_summary["available"]
+                and local_ptu_major == target_ptu_major
+                and (not wiki_ptu_code or ptu_summary.get("wiki_build") == wiki_ptu_code)
             )
-        )
 
         self.upstream_versions = {
             "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "upstream": {
-                "live_version": uex_live or wiki_live_code,
-                "ptu_version": uex_ptu or wiki_ptu_code or "None active",
+                "live_version": target_live_major or uex_live or wiki_live_code,
+                "uex_live_version": uex_live or None,
+                "ptu_version": target_ptu_major or None,
+                "ptu_active": ptu_active,
                 "wiki_live_build": wiki_live_code,
+                "wiki_live_behind": wiki_live_behind,
                 "wiki_ptu_build": wiki_ptu_code or None,
                 "wiki_has_ptu_positions": bool(wiki_ptu_code),
             },
             "local": {
                 "active_channel": self.channel,
                 "live": {**live_summary, "aligned": live_aligned},
-                "ptu": {**ptu_summary, "aligned": ptu_aligned},
+                "ptu": {**ptu_summary, "aligned": ptu_aligned, "ptu_active": ptu_active},
             },
         }
         return self.upstream_versions
@@ -424,12 +453,15 @@ class StarmapCatalog:
             resp.raise_for_status()
             cleaned = _normalize_wiki_locations(resp.json().get("data", []))
 
-            ptu_additions = 0
+            uex_additions = 0
             source_desc = f"{WIKI_POSITIONS_URL} ({wiki_build or 'default'})"
 
-            # For PTU (when Wiki doesn't yet publish a dedicated PTU DataForge dump),
-            # enrich with any new PTU/recent settlements & stations tracked on UEX Corp API.
-            if ch == "ptu" and not up["wiki_ptu_build"]:
+            # Enrich from UEX Corp whenever Wiki DataForge hasn't published the latest LIVE/PTU build yet
+            needs_uex_enrichment = (
+                (ch == "live" and up.get("wiki_live_behind"))
+                or (ch == "ptu" and not up.get("wiki_ptu_build"))
+            )
+            if needs_uex_enrichment:
                 by_norm: dict[tuple[str, str], dict[str, Any]] = {
                     (l["system"], _norm(l["name"])): l for l in cleaned
                 }
@@ -484,16 +516,26 @@ class StarmapCatalog:
                                 "y": parent["y"] + dy,
                                 "z": parent["z"] + dz,
                                 "approximate": True,
-                                "data_source": "uex-ptu",
+                                "data_source": f"uex-{ch}",
                             }
                             cleaned.append(entry)
                             by_norm[(sys_name, nk)] = entry
-                            ptu_additions += 1
-                source_desc = f"{WIKI_POSITIONS_URL} ({wiki_build}) + UEX Corp {up['ptu_version']}-PTU"
+                            uex_additions += 1
+                ver_tag = up["ptu_version"] if (ch == "ptu" and up.get("ptu_active")) else up["live_version"]
+                source_desc = f"{WIKI_POSITIONS_URL} ({wiki_build}) + UEX Corp {ver_tag}-{ch.upper()}"
 
-        game_version = (
-            f"{up['ptu_version']}-PTU" if ch == "ptu" and up["ptu_version"] else (wiki_build or f"{up['live_version']}-LIVE")
-        )
+        if ch == "ptu":
+            if up.get("ptu_active") and up.get("ptu_version"):
+                game_version = up["wiki_ptu_build"] or f"{up['ptu_version']}-PTU"
+            else:
+                game_version = f"{up['live_version']}-LIVE (No PTU active)"
+        else:
+            # LIVE: prefer authoritative UEX major version if Wiki DataForge dump is still behind!
+            if up.get("wiki_live_behind") and up.get("live_version"):
+                game_version = f"{up['live_version']}-LIVE"
+            else:
+                game_version = wiki_build or f"{up['live_version']}-LIVE"
+
         out_path = self._path_for(ch)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -502,7 +544,7 @@ class StarmapCatalog:
             "wiki_build": wiki_build,
             "source": source_desc,
             "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "ptu_additions": ptu_additions,
+            "ptu_additions": uex_additions,
             "is_custom_import": False,
             "count": len(cleaned),
             "locations": cleaned,

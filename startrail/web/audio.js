@@ -46,7 +46,7 @@ export const VOICE_PERSONAS = {
 export class CoPilotAudio {
   constructor() {
     this.ctx = null;
-    this.armed = false;
+    this.armed = true; // Armed by default so GPWS & Betty callouts work immediately
     this.config = {
       enabled: true,
       voice_persona: "betty",
@@ -89,6 +89,27 @@ export class CoPilotAudio {
       setTimeout(() => this._loadVoices(), 400);
       setTimeout(() => this._loadVoices(), 1400);
     }
+
+    // Automatically unlock Web Audio on first user gesture if browser autoplay policy starts AudioContext suspended
+    if (typeof window !== "undefined") {
+      this._installAutoUnlock();
+    }
+  }
+
+  _installAutoUnlock() {
+    const unlock = () => {
+      if (this.armed) {
+        this._ensureContext();
+      }
+      if (this.ctx && this.ctx.state === "running") {
+        window.removeEventListener("pointerdown", unlock, true);
+        window.removeEventListener("keydown", unlock, true);
+        window.removeEventListener("touchstart", unlock, true);
+      }
+    };
+    window.addEventListener("pointerdown", unlock, { capture: true, passive: true });
+    window.addEventListener("keydown", unlock, { capture: true, passive: true });
+    window.addEventListener("touchstart", unlock, { capture: true, passive: true });
   }
 
   onVoicesChanged(cb) {
@@ -135,12 +156,12 @@ export class CoPilotAudio {
     this.config = { ...this.config, ...cfg };
   }
 
-  arm(enable = true) {
+  arm(enable = true, { silent = false } = {}) {
     this.armed = enable;
     if (enable) {
       this._ensureContext();
       if (this._bc) this._bc.postMessage({ type: "claim_audio", tabId: this._tabId });
-      this.playTone("info_pip");
+      if (!silent) this.playTone("info_pip");
     } else {
       this.stopAll();
     }
@@ -162,13 +183,15 @@ export class CoPilotAudio {
   }
 
   _ensureContext() {
-    if (!this.ctx) {
-      const AudioCtx = window.AudioContext || window.webkitAudioContext;
-      if (AudioCtx) this.ctx = new AudioCtx();
-    }
-    if (this.ctx && this.ctx.state === "suspended") {
-      this.ctx.resume();
-    }
+    try {
+      if (!this.ctx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) this.ctx = new AudioCtx();
+      }
+      if (this.ctx && this.ctx.state === "suspended") {
+        this.ctx.resume().catch(() => {});
+      }
+    } catch (_) {}
   }
 
   /** Run a live 500 -> 200 -> 100 -> 50 -> 30 -> 20 -> 10 -> Touchdown audition sequence. */

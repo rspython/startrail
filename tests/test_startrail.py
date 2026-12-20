@@ -383,11 +383,12 @@ def test_respawn_and_deep_space_nav_fixes(tmp_path: Path) -> None:
 
 def test_logbook_env_version_separation_and_passport_aging(tmp_path: Path) -> None:
     import time
-    from startrail.catalog import extract_major_version
+    from startrail.catalog import _version_tuple, extract_major_version
 
     assert extract_major_version("4.10.3-LIVE.13165946") == "4.10.3"
     assert extract_major_version("5.0.0-PTU.1320999") == "5.0.0"
     assert extract_major_version("5.0.0-PTU") == "5.0.0"
+    assert _version_tuple("5.0.0") > _version_tuple("4.10.3-LIVE.13165946")
 
     catalog = StarmapCatalog(channel="live")
     rec = FlightRecorder(catalog, db_path=tmp_path / "env_sep.db")

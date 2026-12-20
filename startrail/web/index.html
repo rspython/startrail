@@ -45,9 +45,9 @@
           <span class="mt-sep">·</span>
           <span id="hdr-uec" class="mt-uec">—</span>
         </div>
-        <button id="btn-audio-arm" class="audio-pill" title="Arm or mute GPWS and Co-Pilot audio">
+        <button id="btn-audio-arm" class="audio-pill armed" title="Voice armed by default — click to mute or re-arm GPWS and Co-Pilot audio">
           <span class="audio-wave" aria-hidden="true"><i></i><i></i><i></i></span>
-          <span id="audio-arm-label">Arm Voice</span>
+          <span id="audio-arm-label">Voice Armed</span>
         </button>
       </div>
     </header>
@@ -56,6 +56,17 @@
     <div id="alert-toast" class="alert-toast hidden" aria-live="assertive">
       <span id="alert-toast-badge" class="toast-badge">ALERT</span>
       <span id="alert-toast-text" class="toast-text"></span>
+    </div>
+
+    <!-- STARTUP VERSION UPDATE PROMPT -->
+    <div id="version-update-prompt" class="version-prompt hidden" role="dialog" aria-live="polite" aria-label="Starmap version update available">
+      <div class="vp-eyebrow">PATCH UPDATE DETECTED</div>
+      <div id="vu-title" class="vp-title">New Star Citizen version available</div>
+      <div id="vu-detail" class="vp-detail">Sync starmap data now?</div>
+      <div class="vp-actions">
+        <button id="btn-vu-sync" class="accent-btn">Yes, Sync Data</button>
+        <button id="btn-vu-dismiss" class="ghost-btn">Not Now</button>
+      </div>
     </div>
 
     <!-- MAIN FULL-BLEED CANVAS -->
