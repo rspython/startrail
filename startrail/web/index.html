@@ -196,6 +196,25 @@
               <span class="rail-title">Recorded Sorties</span>
               <button id="btn-refresh-sessions" class="ghost-btn">Sync</button>
             </div>
+            <div class="logbook-filters">
+              <div class="lf-row">
+                <div class="lf-env-group" id="logbook-env-switcher">
+                  <button class="lf-btn active" data-lb-env="live">LIVE</button>
+                  <button class="lf-btn" data-lb-env="ptu">PTU</button>
+                </div>
+                <span id="logbook-ver-badge" class="lf-ver-badge">v4.10.3</span>
+              </div>
+              <div class="lf-scope-group" id="logbook-scope-switcher">
+                <button class="lf-scope-btn active" data-scope="current">
+                  <span id="lb-scope-cur-lbl">Current</span>
+                  <span id="lb-scope-cur-cnt" class="lf-cnt">0</span>
+                </button>
+                <button class="lf-scope-btn" data-scope="historic">
+                  <span>Historic</span>
+                  <span id="lb-scope-hist-cnt" class="lf-cnt">0</span>
+                </button>
+              </div>
+            </div>
             <div id="session-list" class="sortie-list"></div>
           </aside>
 
@@ -304,7 +323,7 @@
             </div>
 
             <div class="atlas-intro">
-              <div class="eyebrow">VERSE EXPLORATION ATLAS</div>
+              <div id="passport-env-eyebrow" class="eyebrow">VERSE EXPLORATION ATLAS</div>
               <h1 class="display-title">Celestial Passport</h1>
               <p id="pass-counts" class="soft-copy">0 of 0 major worlds, stations, and jump points logged</p>
             </div>
@@ -318,7 +337,17 @@
             </div>
           </div>
 
-          <div class="atlas-tabs" id="passport-sys-tabs"></div>
+          <div class="atlas-bar">
+            <div class="atlas-tabs" id="passport-sys-tabs"></div>
+            <div class="vibrancy-legend" aria-label="Visit recency and frequency legend">
+              <span class="vl-item"><i class="vl-dot vl-radiant"></i>Frequent</span>
+              <span class="vl-item"><i class="vl-dot vl-fresh"></i>Fresh</span>
+              <span class="vl-item"><i class="vl-dot vl-active"></i>This Week</span>
+              <span class="vl-item"><i class="vl-dot vl-fading"></i>Aging</span>
+              <span class="vl-item"><i class="vl-dot vl-dormant"></i>Dormant</span>
+              <span class="vl-item"><i class="vl-dot vl-uncharted"></i>Uncharted</span>
+            </div>
+          </div>
           <div id="passport-system-body" class="atlas-body"></div>
         </div>
       </section>

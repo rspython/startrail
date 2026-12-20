@@ -14,6 +14,7 @@ let scenarios = [];
 let messageCatalog = [];
 let currentSystem = "stanton";
 let currentChannel = "live";
+let logbookScope = "current"; // "current" | "historic"
 let lastPlayerSystem = null;
 let systemLocations = [];
 let activeView = "starmap";
@@ -50,6 +51,42 @@ function fmtDuration(sec) {
 function fmtClock(tsMs) {
   if (!tsMs) return "--:--";
   return new Date(tsMs).toTimeString().slice(0, 8);
+}
+
+function fmtShortDateTime(ms) {
+  if (!ms) return "—";
+  const d = new Date(ms);
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  }
+  return (
+    d.toLocaleDateString([], { month: "short", day: "numeric" }) +
+    " · " +
+    d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+  );
+}
+
+function fmtRelativeAge(ms) {
+  if (!ms) return "Never";
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diffSec < 90) return "Just now";
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 48) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  if (days < 14) return `${days}d ago`;
+  const weeks = Math.floor(days / 7);
+  if (weeks < 9) return `${weeks}w ago`;
+  const months = Math.floor(days / 30);
+  if (months < 12) return `${months}mo ago`;
+  const years = Math.floor(days / 365);
+  return `${years}y ago`;
 }
 
 function fmtSpeed(spd) {
@@ -135,12 +172,23 @@ function updateChannelBadges(channel, meta) {
     b.classList.toggle("active", active && currentChannel === "live");
     b.classList.toggle("ptu-active", active && currentChannel === "ptu");
   });
+  document.querySelectorAll("#logbook-env-switcher .lf-btn").forEach((b) => {
+    const active = b.dataset.lbEnv === currentChannel;
+    b.classList.toggle("active", active && currentChannel === "live");
+    b.classList.toggle("ptu-active", active && currentChannel === "ptu");
+  });
   const verStr = meta?.game_version || currentChannel.toUpperCase();
+  const majorVer = meta?.major_version || "";
   const extra = meta?.ptu_additions ? ` · +${meta.ptu_additions} PTU` : "";
   const vEl = $("hud-map-version");
   if (vEl) {
     vEl.textContent = `${currentChannel.toUpperCase()} · ${verStr}${extra}`;
     vEl.className = `dh-version-line ${currentChannel === "ptu" ? "text-gold" : ""}`;
+  }
+  const lbVer = $("logbook-ver-badge");
+  if (lbVer && majorVer) {
+    lbVer.textContent = `v${majorVer}`;
+    lbVer.className = `lf-ver-badge ${currentChannel === "ptu" ? "text-gold" : "text-holo"}`;
   }
 }
 
@@ -150,6 +198,7 @@ async function switchStarmapChannel(channel) {
     body: JSON.stringify({ channel }),
   });
   await loadStarmap(currentSystem);
+  if (activeView === "logbook") loadSessions();
   if (activeView === "passport") loadPassport();
 }
 
@@ -330,11 +379,41 @@ function initMapSearch() {
 // ── LOGBOOK ────────────────────────────────────────────────────────────────
 
 async function loadSessions() {
-  const data = await apiJson("/api/sessions?limit=40");
+  const data = await apiJson(
+    `/api/sessions?limit=60&channel=${encodeURIComponent(currentChannel)}&scope=${encodeURIComponent(logbookScope)}`
+  );
+  const ch = (data.channel || currentChannel || "live").toLowerCase();
+  const curVer = data.current_version || "";
+
+  // Sync environment & scope pill badges
+  document.querySelectorAll("#logbook-env-switcher .lf-btn").forEach((b) => {
+    const active = b.dataset.lbEnv === ch;
+    b.classList.toggle("active", active && ch === "live");
+    b.classList.toggle("ptu-active", active && ch === "ptu");
+  });
+  document.querySelectorAll("#logbook-scope-switcher .lf-scope-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.scope === logbookScope);
+  });
+  const lbVer = $("logbook-ver-badge");
+  if (lbVer) {
+    lbVer.textContent = curVer ? `v${curVer}` : ch.toUpperCase();
+    lbVer.className = `lf-ver-badge ${ch === "ptu" ? "text-gold" : "text-holo"}`;
+  }
+  const curLbl = $("lb-scope-cur-lbl");
+  if (curLbl) curLbl.textContent = curVer ? `v${curVer}` : "Current";
+  const curCnt = $("lb-scope-cur-cnt");
+  if (curCnt) curCnt.textContent = String(data.current_count ?? 0);
+  const histCnt = $("lb-scope-hist-cnt");
+  if (histCnt) histCnt.textContent = String(data.historic_count ?? 0);
+
   const listEl = $("session-list");
   const sessions = data.sessions || [];
   if (!sessions.length) {
-    listEl.innerHTML = `<div class="quiet-empty">No sorties recorded yet.</div>`;
+    const emptyMsg =
+      logbookScope === "historic"
+        ? `No earlier ${ch.toUpperCase()} logbooks from previous patches yet (active: v${curVer || "—"}).`
+        : `No ${ch.toUpperCase()} v${curVer || "—"} sorties recorded yet.`;
+    listEl.innerHTML = `<div class="quiet-empty" style="padding:32px 14px;">${emptyMsg}</div>`;
     $("session-detail").classList.add("hidden");
     $("session-detail-empty").classList.remove("hidden");
     return;
@@ -347,11 +426,13 @@ async function loadSessions() {
     .map((s) => {
       const uecClass = s.uec_delta > 0 ? "text-mint" : s.uec_delta < 0 ? "text-coral" : "";
       const uecStr = s.uec_delta ? `${s.uec_delta > 0 ? "+" : ""}${Number(s.uec_delta).toLocaleString()}` : "0";
+      const verTag = s.game_version ? `v${s.game_version}` : "Legacy";
+      const tagCls = logbookScope === "historic" ? "historic" : ch === "ptu" ? "ptu" : "";
       return `
         <div class="session-card ${s.id === selectedSessionId ? "active" : ""}" data-id="${s.id}">
           <div class="sc-top">
-            <span>Sortie #${s.id} · ${fmtClock(s.started_at_ms)}</span>
-            <span>${(s.source || "live").toUpperCase()}</span>
+            <span>#${s.id} · ${fmtShortDateTime(s.started_at_ms)}</span>
+            <span class="sc-ver-tag ${tagCls}">${verTag}</span>
           </div>
           <div class="sc-ship">${s.primary_ship || "On Foot"}</div>
           <div class="sc-places">${(s.places || []).join(" → ") || "Acquiring fix…"}</div>
@@ -382,7 +463,8 @@ async function loadSessionDetail(id) {
   $("session-detail-empty").classList.add("hidden");
   $("session-detail").classList.remove("hidden");
 
-  $("det-meta").textContent = `SORTIE #${s.id} · ${new Date(s.started_at_ms).toLocaleString()}`;
+  const envLabel = `${(s.channel || "live").toUpperCase()}${s.game_version ? ` v${s.game_version}` : ""}`;
+  $("det-meta").textContent = `${envLabel} · SORTIE #${s.id} · ${new Date(s.started_at_ms).toLocaleString()}`;
   $("det-title").textContent = s.primary_ship || "Flight Sortie";
   const places = [...new Set((d.visits || []).map((v) => v.location_name))];
   $("det-route-line").textContent = places.length ? places.join("  →  ") : "Awaiting location fixes";
@@ -431,7 +513,13 @@ async function loadSessionDetail(id) {
 // ── PASSPORT ATLAS ─────────────────────────────────────────────────────────
 
 async function loadPassport() {
-  passportData = await apiJson("/api/passport");
+  passportData = await apiJson(`/api/passport?channel=${encodeURIComponent(currentChannel)}`);
+  const ch = (passportData.channel || currentChannel || "live").toUpperCase();
+  const ey = $("passport-env-eyebrow");
+  if (ey) {
+    ey.textContent = `${ch} · VERSE EXPLORATION ATLAS`;
+    ey.className = `eyebrow ${ch === "PTU" ? "text-gold" : ""}`;
+  }
   const pct = passportData.overall.pct;
   $("pass-pct").textContent = `${pct.toFixed(1)}%`;
   const ring = $("pass-ring");
@@ -473,9 +561,14 @@ function renderPassportSystem(sys) {
     return;
   }
   body.innerHTML = info.locations
-    .map(
-      (loc) => `
-      <div class="atlas-item ${loc.visited ? "visited" : ""}" data-sys="${sys}" data-uuid="${loc.uuid}">
+    .map((loc) => {
+      const tier = loc.visited ? `tier-${loc.vibrancy || "active"}` : "tier-uncharted";
+      const ageTxt = loc.visited ? fmtRelativeAge(loc.last_visit_ms) : "Uncharted";
+      const tooltip = loc.visited && loc.last_visit_ms
+        ? `Last visited ${new Date(loc.last_visit_ms).toLocaleString()} (${loc.visits}× total)`
+        : "Not yet visited in this environment";
+      return `
+      <div class="atlas-item ${loc.visited ? "visited" : ""} ${tier}" data-sys="${sys}" data-uuid="${loc.uuid}" title="${tooltip}">
         <div class="atlas-left">
           <span class="world-dot"></span>
           <div style="min-width:0">
@@ -483,9 +576,12 @@ function renderPassportSystem(sys) {
             <div class="atlas-sub">${fmtType(loc.type)}${loc.parent_name ? ` · ${loc.parent_name}` : ""}</div>
           </div>
         </div>
-        <span class="atlas-stamp">${loc.visited ? `${loc.visits}×` : "—"}</span>
-      </div>`
-    )
+        <div class="atlas-right">
+          <span class="atlas-stamp">${loc.visited ? `${loc.visits}×` : "—"}</span>
+          <span class="atlas-age">${ageTxt}</span>
+        </div>
+      </div>`;
+    })
     .join("");
 
   body.querySelectorAll(".atlas-item").forEach((item) => {
@@ -1030,6 +1126,16 @@ async function init() {
   };
   $("btn-map-reset").onclick = () => starmap.resetCamera();
   $("btn-refresh-sessions").onclick = () => loadSessions();
+  document.querySelectorAll("#logbook-env-switcher .lf-btn").forEach((btn) => {
+    btn.onclick = () => switchStarmapChannel(btn.dataset.lbEnv);
+  });
+  document.querySelectorAll("#logbook-scope-switcher .lf-scope-btn").forEach((btn) => {
+    btn.onclick = () => {
+      logbookScope = btn.dataset.scope;
+      selectedSessionId = null;
+      loadSessions();
+    };
+  });
 
   // Co-Pilot Voice Studio controls
   document.querySelectorAll("#cp-persona-group .pill-btn").forEach((btn) => {

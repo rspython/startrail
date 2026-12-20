@@ -379,3 +379,83 @@ def test_respawn_and_deep_space_nav_fixes(tmp_path: Path) -> None:
     assert m4["recenter_seq"] > seq_after_qt
     assert m4["recenter_reason"] == "respawn"
     rec.close()
+
+
+def test_logbook_env_version_separation_and_passport_aging(tmp_path: Path) -> None:
+    import time
+    from startrail.catalog import extract_major_version
+
+    assert extract_major_version("4.10.3-LIVE.13165946") == "4.10.3"
+    assert extract_major_version("5.0.0-PTU.1320999") == "5.0.0"
+    assert extract_major_version("5.0.0-PTU") == "5.0.0"
+
+    catalog = StarmapCatalog(channel="live")
+    rec = FlightRecorder(catalog, db_path=tmp_path / "env_sep.db")
+    live_ver = catalog.current_major_version("live")
+    ptu_ver = catalog.current_major_version("ptu")
+    now_ms = int(time.time() * 1000)
+
+    # Seed current LIVE, 2 historic LIVE patches, current PTU, and 1 historic PTU patch
+    rec.conn.executemany(
+        """
+        INSERT INTO sessions (started_at_ms, ended_at_ms, source, channel, game_version, primary_ship)
+        VALUES (?, ?, 'live', ?, ?, ?)
+        """,
+        [
+            (now_ms - 1_000, now_ms, "live", live_ver, "LIVE Current Ship"),
+            (now_ms - 50_000, now_ms - 40_000, "live", "4.9.0", "LIVE Historic Newer"),
+            (now_ms - 90_000, now_ms - 80_000, "live", "4.5.0", "LIVE Historic Older"),
+            (now_ms - 2_000, now_ms - 1_000, "ptu", ptu_ver, "PTU Current Ship"),
+            (now_ms - 60_000, now_ms - 55_000, "ptu", "4.11.0", "PTU Historic Ship"),
+        ],
+    )
+    rec.conn.commit()
+
+    live_cur = rec.list_sessions(channel="live", scope="current")
+    assert [s["primary_ship"] for s in live_cur] == ["LIVE Current Ship"]
+
+    live_hist = rec.list_sessions(channel="live", scope="historic")
+    # Most recent to oldest across earlier LIVE versions only
+    assert [s["primary_ship"] for s in live_hist] == ["LIVE Historic Newer", "LIVE Historic Older"]
+
+    ptu_cur = rec.list_sessions(channel="ptu", scope="current")
+    assert [s["primary_ship"] for s in ptu_cur] == ["PTU Current Ship"]
+
+    ptu_hist = rec.list_sessions(channel="ptu", scope="historic")
+    assert [s["primary_ship"] for s in ptu_hist] == ["PTU Historic Ship"]
+
+    # Verify Passport aging vibrancy tiers (radiant vs fresh vs active vs fading vs dormant)
+    assert FlightRecorder._compute_vibrancy(5, now_ms - 2 * 3_600_000, now_ms)[0] == "radiant"
+    assert FlightRecorder._compute_vibrancy(1, now_ms - 10 * 3_600_000, now_ms)[0] == "fresh"
+    assert FlightRecorder._compute_vibrancy(1, now_ms - 4 * 86_400_000, now_ms)[0] == "active"
+    assert FlightRecorder._compute_vibrancy(1, now_ms - 15 * 86_400_000, now_ms)[0] == "fading"
+    assert FlightRecorder._compute_vibrancy(2, now_ms - 45 * 86_400_000, now_ms)[0] == "dormant"
+    assert FlightRecorder._compute_vibrancy(0, None, now_ms)[0] == "uncharted"
+
+    # Verify Passport environment isolation + vibrancy field present
+    lorville = catalog.match_name("Lorville", system_hint="stanton")
+    assert lorville is not None
+    sid_live = live_cur[0]["id"]
+    for _ in range(4):
+        rec.conn.execute(
+            """
+            INSERT INTO location_visits (session_id, entered_at_ms, location_uuid, location_name, system_name, hierarchy_json)
+            VALUES (?, ?, ?, 'Lorville', 'stanton', '["Stanton","Hurston","Lorville"]')
+            """,
+            (sid_live, now_ms - 60_000, lorville["uuid"]),
+        )
+    rec.conn.commit()
+
+    pass_live = rec.get_passport(channel="live")
+    lor_entry = next(l for l in pass_live["systems"]["stanton"]["locations"] if l["name"] == "Lorville")
+    assert lor_entry["visited"] is True
+    assert lor_entry["visits"] == 4
+    assert lor_entry["vibrancy"] == "radiant"
+    assert lor_entry["age_hours"] is not None and lor_entry["age_hours"] < 1.0
+
+    # PTU passport should NOT see LIVE visits
+    pass_ptu = rec.get_passport(channel="ptu")
+    lor_ptu = next(l for l in pass_ptu["systems"]["stanton"]["locations"] if l["name"] == "Lorville")
+    assert lor_ptu["visited"] is False
+    assert lor_ptu["vibrancy"] == "uncharted"
+    rec.close()

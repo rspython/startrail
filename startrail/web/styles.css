@@ -651,6 +651,87 @@ html, body {
   padding: 16px 18px 12px;
   border-bottom: 1px solid var(--hairline);
 }
+.logbook-filters {
+  padding: 10px 14px 12px;
+  border-bottom: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.lf-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.lf-env-group, .lf-scope-group {
+  display: flex;
+  gap: 4px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  padding: 2px;
+}
+.lf-scope-group { width: 100%; }
+.lf-btn, .lf-scope-btn {
+  border: 0;
+  background: transparent;
+  color: var(--ink-mute);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  padding: 4px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: color 0.14s, background 0.14s;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.lf-scope-btn { flex: 1; padding: 5px 8px; }
+.lf-btn:hover, .lf-scope-btn:hover { color: var(--ink); }
+.lf-btn.active {
+  background: rgba(82, 200, 255, 0.16);
+  color: var(--holo);
+}
+.lf-btn.ptu-active {
+  background: rgba(244, 184, 96, 0.18);
+  color: var(--gold);
+}
+.lf-scope-btn.active {
+  background: rgba(82, 200, 255, 0.14);
+  color: var(--ink);
+}
+.lf-ver-badge {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.06em;
+  color: var(--ink-soft);
+}
+.lf-cnt {
+  font-size: 9.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--ink-soft);
+}
+.sc-ver-tag {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(82, 200, 255, 0.10);
+  color: var(--holo);
+}
+.sc-ver-tag.ptu {
+  background: rgba(244, 184, 96, 0.13);
+  color: var(--gold);
+}
+.sc-ver-tag.historic {
+  background: rgba(160, 184, 206, 0.11);
+  color: var(--ink-soft);
+}
 .rail-title {
   font-family: var(--font-display);
   font-size: 13px;
@@ -918,15 +999,46 @@ html, body {
   flex-wrap: wrap;
 }
 
+.atlas-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  margin: 22px 0 18px;
+}
 .atlas-tabs {
   display: flex;
   gap: 10px;
-  margin: 22px 0 18px;
+  margin: 0;
 }
+.vibrancy-legend {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.05em;
+  color: var(--ink-mute);
+}
+.vl-item { display: inline-flex; align-items: center; gap: 5px; }
+.vl-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.vl-radiant { background: #4DE0A5; box-shadow: 0 0 8px rgba(77, 224, 165, 0.85); }
+.vl-fresh   { background: #F4B860; box-shadow: 0 0 7px rgba(244, 184, 96, 0.72); }
+.vl-active  { background: #D49C55; box-shadow: 0 0 4px rgba(212, 156, 85, 0.4); }
+.vl-fading  { background: #7D98B2; }
+.vl-dormant { background: #4E6073; }
+.vl-uncharted { border: 1.5px solid var(--ink-mute); background: transparent; }
 
 .atlas-body {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(255px, 1fr));
   gap: 6px 22px;
 }
 
@@ -934,13 +1046,15 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 8px;
+  gap: 10px;
+  padding: 10px 10px;
   border-bottom: 1px solid var(--hairline);
+  border-left: 2px solid transparent;
   cursor: pointer;
   transition: background 0.14s, padding-left 0.14s;
   border-radius: 6px;
 }
-.atlas-item:hover { background: var(--glass-hover); padding-left: 12px; }
+.atlas-item:hover { background: var(--glass-hover); padding-left: 14px; }
 .atlas-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .world-dot {
   width: 9px;
@@ -949,15 +1063,74 @@ html, body {
   border: 1.5px solid var(--ink-mute);
   flex-shrink: 0;
 }
-.atlas-item.visited .world-dot {
-  border-color: transparent;
-  background: var(--gold);
-  box-shadow: 0 0 10px rgba(244, 184, 96, 0.55);
-}
 .atlas-name { font-size: 13px; color: var(--ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .atlas-item:not(.visited) .atlas-name { color: var(--ink-mute); }
 .atlas-sub { font-family: var(--font-mono); font-size: 10px; color: var(--ink-mute); }
-.atlas-stamp { font-family: var(--font-mono); font-size: 11px; color: var(--gold); }
+.atlas-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+  flex-shrink: 0;
+}
+.atlas-stamp { font-family: var(--font-mono); font-size: 11px; font-weight: 500; color: var(--ink-mute); }
+.atlas-age { font-family: var(--font-mono); font-size: 9.5px; color: var(--ink-mute); letter-spacing: 0.02em; }
+
+/* Graduated recency & frequency vibrancy tiers */
+.atlas-item.tier-radiant {
+  border-left-color: rgba(77, 224, 165, 0.82);
+  background: linear-gradient(90deg, rgba(77, 224, 165, 0.08), rgba(82, 200, 255, 0.02) 65%, transparent);
+}
+.atlas-item.tier-radiant .world-dot {
+  border-color: transparent;
+  background: #4DE0A5;
+  box-shadow: 0 0 12px rgba(77, 224, 165, 0.9), 0 0 4px rgba(255, 255, 255, 0.7);
+}
+.atlas-item.tier-radiant .atlas-name { color: #F4FBFF; font-weight: 500; }
+.atlas-item.tier-radiant .atlas-stamp { color: #4DE0A5; }
+.atlas-item.tier-radiant .atlas-age { color: #8DECC8; }
+
+.atlas-item.tier-fresh {
+  border-left-color: rgba(244, 184, 96, 0.72);
+  background: linear-gradient(90deg, rgba(244, 184, 96, 0.07), transparent 60%);
+}
+.atlas-item.tier-fresh .world-dot {
+  border-color: transparent;
+  background: #F4B860;
+  box-shadow: 0 0 11px rgba(244, 184, 96, 0.78);
+}
+.atlas-item.tier-fresh .atlas-name { color: #EEF5FB; }
+.atlas-item.tier-fresh .atlas-stamp { color: #F4B860; }
+.atlas-item.tier-fresh .atlas-age { color: #DEC18E; }
+
+.atlas-item.tier-active {
+  border-left-color: rgba(212, 156, 85, 0.42);
+}
+.atlas-item.tier-active .world-dot {
+  border-color: transparent;
+  background: #D49C55;
+  box-shadow: 0 0 6px rgba(212, 156, 85, 0.42);
+}
+.atlas-item.tier-active .atlas-name { color: #D2E1EE; }
+.atlas-item.tier-active .atlas-stamp { color: #D49C55; }
+.atlas-item.tier-active .atlas-age { color: #9BB0C4; }
+
+.atlas-item.tier-fading .world-dot {
+  border-color: transparent;
+  background: #7D98B2;
+  opacity: 0.85;
+}
+.atlas-item.tier-fading .atlas-name { color: #9DB3C7; }
+.atlas-item.tier-fading .atlas-stamp { color: #8EA6BC; }
+.atlas-item.tier-fading .atlas-age { color: #6F859B; }
+
+.atlas-item.tier-dormant .world-dot {
+  border-color: rgba(110, 134, 158, 0.55);
+  background: rgba(78, 96, 115, 0.65);
+}
+.atlas-item.tier-dormant .atlas-name { color: #75889B; }
+.atlas-item.tier-dormant .atlas-stamp { color: #687B8E; }
+.atlas-item.tier-dormant .atlas-age { color: #56687A; }
 
 /* ── 04: CO-PILOT VOICE STUDIO ──────────────────────────────────────────── */
 

@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     started_at_ms INTEGER NOT NULL,
     ended_at_ms INTEGER NOT NULL,
     source TEXT NOT NULL DEFAULT 'live',
+    channel TEXT NOT NULL DEFAULT 'live',
+    game_version TEXT NOT NULL DEFAULT '',
     player_name TEXT DEFAULT '',
     primary_ship TEXT DEFAULT '',
     shard_name TEXT DEFAULT '',
@@ -138,7 +140,7 @@ class FlightRecorder:
         self.conn.execute("PRAGMA wal_autocheckpoint = 2000;")
         self.conn.executescript(SCHEMA_SQL)
         # Lightweight forward-compatible schema migration for existing user DBs
-        existing_cols = {
+        existing_sample_cols = {
             r["name"] for r in self.conn.execute("PRAGMA table_info(flight_samples)").fetchall()
         }
         for col, ddl in (
@@ -146,13 +148,38 @@ class FlightRecorder:
             ("body_uuid", "TEXT"),
             ("system_name", "TEXT DEFAULT ''"),
         ):
-            if col not in existing_cols:
+            if col not in existing_sample_cols:
                 self.conn.execute(f"ALTER TABLE flight_samples ADD COLUMN {col} {ddl}")
+
+        existing_sess_cols = {
+            r["name"] for r in self.conn.execute("PRAGMA table_info(sessions)").fetchall()
+        }
+        migrated_sessions = False
+        for col, ddl in (
+            ("channel", "TEXT NOT NULL DEFAULT 'live'"),
+            ("game_version", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if col not in existing_sess_cols:
+                self.conn.execute(f"ALTER TABLE sessions ADD COLUMN {col} {ddl}")
+                migrated_sessions = True
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_env ON sessions(channel, game_version, started_at_ms DESC)"
+        )
+        # Backfill legacy pre-migration sessions to active environment/major version so they stay visible
+        if migrated_sessions:
+            cur_ch = self.catalog.channel
+            cur_ver = self.catalog.current_major_version(cur_ch)
+            self.conn.execute(
+                "UPDATE sessions SET channel = ?, game_version = ? WHERE game_version = ''",
+                (cur_ch, cur_ver),
+            )
         self.conn.commit()
 
         # Live runtime state
         self.active_session_id: int | None = None
         self._last_source: str | None = None
+        self._last_channel: str | None = None
+        self._last_game_version: str | None = None
         self._last_frame_ms: int = 0
         self._last_sample_ms: int = 0
         self._last_flush_ms: int = 0
@@ -276,10 +303,14 @@ class FlightRecorder:
 
     def _ensure_session(self, frame: dict[str, Any]) -> int:
         source = frame.get("source", "live")
+        channel = self.catalog.channel
+        major_ver = self.catalog.current_major_version(channel)
         now_ms = frame["timestamp_ms"]
         if (
             self.active_session_id is not None
             and self._last_source == source
+            and self._last_channel == channel
+            and self._last_game_version == major_ver
             and (now_ms - self._last_frame_ms) < 120_000
         ):
             return self.active_session_id
@@ -291,14 +322,16 @@ class FlightRecorder:
         cur = self.conn.execute(
             """
             INSERT INTO sessions (
-                started_at_ms, ended_at_ms, source, player_name, primary_ship,
-                shard_name, start_uec, end_uec
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                started_at_ms, ended_at_ms, source, channel, game_version,
+                player_name, primary_ship, shard_name, start_uec, end_uec
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 now_ms,
                 now_ms,
                 source,
+                channel,
+                major_ver,
                 actor.get("player_name", ""),
                 vehicle.get("name", ""),
                 debug.get("shard_name", "") or "",
@@ -309,6 +342,8 @@ class FlightRecorder:
         self.conn.commit()
         self.active_session_id = int(cur.lastrowid)
         self._last_source = source
+        self._last_channel = channel
+        self._last_game_version = major_ver
         self._current_loc_key = None
         self._current_visit_id = None
         self._current_loc_node = None
@@ -868,41 +903,49 @@ class FlightRecorder:
 
     # ── Read Queries for REST API ──────────────────────────────────────────
 
-    def get_map_overlay_data(self) -> dict[str, Any]:
-        """Return visited location counts + aggregated quantum jump arcs for the Starmap."""
+    def get_map_overlay_data(self, channel: str | None = None) -> dict[str, Any]:
+        """Return visited location counts + aggregated quantum jump arcs for the active environment."""
         self.flush(force_session=False)
+        ch = (channel or self.catalog.channel or "live").lower()
         visits = self.conn.execute(
             """
-            SELECT location_uuid, location_name, system_name,
-                   COUNT(*) AS visit_count, MAX(entered_at_ms) AS last_visit_ms
-            FROM location_visits
-            WHERE location_uuid IS NOT NULL
-            GROUP BY location_uuid
-            """
+            SELECT lv.location_uuid, lv.location_name, lv.system_name,
+                   COUNT(*) AS visit_count, MAX(lv.entered_at_ms) AS last_visit_ms
+            FROM location_visits lv
+            JOIN sessions s ON s.id = lv.session_id
+            WHERE lv.location_uuid IS NOT NULL AND s.channel = ?
+            GROUP BY lv.location_uuid
+            """,
+            (ch,),
         ).fetchall()
 
         jumps = self.conn.execute(
             """
-            SELECT origin_uuid, origin_name, dest_uuid, dest_name, system_name,
-                   COUNT(*) AS count, SUM(distance_m) AS total_distance_m,
-                   MAX(ended_at_ms) AS last_jump_ms
-            FROM quantum_jumps
-            WHERE origin_uuid IS NOT NULL AND dest_uuid IS NOT NULL
-            GROUP BY origin_uuid, dest_uuid
+            SELECT qj.origin_uuid, qj.origin_name, qj.dest_uuid, qj.dest_name, qj.system_name,
+                   COUNT(*) AS count, SUM(qj.distance_m) AS total_distance_m,
+                   MAX(qj.ended_at_ms) AS last_jump_ms
+            FROM quantum_jumps qj
+            JOIN sessions s ON s.id = qj.session_id
+            WHERE qj.origin_uuid IS NOT NULL AND qj.dest_uuid IS NOT NULL AND s.channel = ?
+            GROUP BY qj.origin_uuid, qj.dest_uuid
             ORDER BY last_jump_ms DESC
-            """
+            """,
+            (ch,),
         ).fetchall()
 
         # Reconstruct recent planetary aviation flight tracks anchored to bodies/outposts
         sample_rows = self.conn.execute(
             """
-            SELECT session_id, ts_ms, anchor_uuid, body_uuid, system_name, location_name,
-                   ship_name, dx_m, dy_m, altitude, radar_altitude, speed, heading
-            FROM flight_samples
-            WHERE anchor_uuid IS NOT NULL AND radar_altitude IS NOT NULL
-            ORDER BY id DESC
+            SELECT fs.session_id, fs.ts_ms, fs.anchor_uuid, fs.body_uuid, fs.system_name,
+                   fs.location_name, fs.ship_name, fs.dx_m, fs.dy_m, fs.altitude,
+                   fs.radar_altitude, fs.speed, fs.heading
+            FROM flight_samples fs
+            JOIN sessions s ON s.id = fs.session_id
+            WHERE fs.anchor_uuid IS NOT NULL AND fs.radar_altitude IS NOT NULL AND s.channel = ?
+            ORDER BY fs.id DESC
             LIMIT 1200
-            """
+            """,
+            (ch,),
         ).fetchall()
 
         tracks_by_key: dict[tuple[int, str], dict[str, Any]] = {}
@@ -940,16 +983,74 @@ class FlightRecorder:
             "tracks": tracks[-20:],
         }
 
-    def list_sessions(self, limit: int = 40) -> list[dict[str, Any]]:
+    def count_sessions_by_scope(self, channel: str | None = None) -> dict[str, Any]:
+        """Return current vs historic sortie counts for an environment at major-version level."""
+        self.flush(force_session=False)
+        ch = (channel or self.catalog.channel or "live").lower()
+        cur_ver = self.catalog.current_major_version(ch)
+        cur_count = self.conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE channel = ? AND game_version = ?",
+            (ch, cur_ver),
+        ).fetchone()[0]
+        hist_count = self.conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE channel = ? AND game_version != ?",
+            (ch, cur_ver),
+        ).fetchone()[0]
+        return {
+            "channel": ch,
+            "current_version": cur_ver,
+            "current_count": int(cur_count),
+            "historic_count": int(hist_count),
+        }
+
+    def list_sessions(
+        self,
+        limit: int = 40,
+        channel: str | None = None,
+        scope: str = "current",
+    ) -> list[dict[str, Any]]:
+        """List sorties filtered by environment ('live'|'ptu') and scope ('current'|'historic'|'all')."""
         self.flush(force_session=True)
-        rows = self.conn.execute(
-            """
-            SELECT * FROM sessions
-            ORDER BY started_at_ms DESC
-            LIMIT ?
-            """,
-            (limit,),
-        ).fetchall()
+        ch = (channel or self.catalog.channel or "live").lower() if scope != "all_envs" else None
+        cur_ver = self.catalog.current_major_version(ch) if ch else ""
+
+        if scope == "all_envs":
+            rows = self.conn.execute(
+                "SELECT * FROM sessions ORDER BY started_at_ms DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        elif scope == "historic":
+            rows = self.conn.execute(
+                """
+                SELECT * FROM sessions
+                WHERE channel = ? AND game_version != ?
+                ORDER BY started_at_ms DESC
+                LIMIT ?
+                """,
+                (ch, cur_ver, limit),
+            ).fetchall()
+        elif scope == "all":
+            rows = self.conn.execute(
+                """
+                SELECT * FROM sessions
+                WHERE channel = ?
+                ORDER BY started_at_ms DESC
+                LIMIT ?
+                """,
+                (ch, limit),
+            ).fetchall()
+        else:
+            # Default 'current': active environment + active major version (e.g. 4.10.3 or 5.0.0)
+            rows = self.conn.execute(
+                """
+                SELECT * FROM sessions
+                WHERE channel = ? AND game_version = ?
+                ORDER BY started_at_ms DESC
+                LIMIT ?
+                """,
+                (ch, cur_ver, limit),
+            ).fetchall()
+
         out = []
         for r in rows:
             d = dict(r)
@@ -1020,21 +1121,43 @@ class FlightRecorder:
             "events": events,
         }
 
-    def get_passport(self) -> dict[str, Any]:
-        """Compute Exploration Passport completion across all systems."""
+    @staticmethod
+    def _compute_vibrancy(visits: int, last_visit_ms: int | None, now_ms: int) -> tuple[str, float | None]:
+        """Classify passport recency + visit frequency into a vibrancy tier."""
+        if not visits or not last_visit_ms:
+            return "uncharted", None
+        age_hours = max(0.0, (now_ms - last_visit_ms) / 3_600_000.0)
+        if (age_hours <= 24.0 and visits >= 3) or (age_hours <= 168.0 and visits >= 8):
+            return "radiant", round(age_hours, 2)
+        if age_hours <= 48.0 or (age_hours <= 336.0 and visits >= 4):
+            return "fresh", round(age_hours, 2)
+        if age_hours <= 168.0 or (age_hours <= 720.0 and visits >= 6):
+            return "active", round(age_hours, 2)
+        if age_hours <= 720.0:
+            return "fading", round(age_hours, 2)
+        return "dormant", round(age_hours, 2)
+
+    def get_passport(self, channel: str | None = None) -> dict[str, Any]:
+        """Compute Exploration Passport completion & recency aging for the active environment."""
         self.flush(force_session=True)
+        ch = (channel or self.catalog.channel or "live").lower()
+        now_ms = int(time.time() * 1000)
         visited_rows = self.conn.execute(
             """
-            SELECT location_uuid, COUNT(*) AS visits, MAX(entered_at_ms) AS last_visit_ms
-            FROM location_visits
-            WHERE location_uuid IS NOT NULL
-            GROUP BY location_uuid
-            """
+            SELECT lv.location_uuid, COUNT(*) AS visits, MAX(lv.entered_at_ms) AS last_visit_ms
+            FROM location_visits lv
+            JOIN sessions s ON s.id = lv.session_id
+            WHERE lv.location_uuid IS NOT NULL AND s.channel = ?
+            GROUP BY lv.location_uuid
+            """,
+            (ch,),
         ).fetchall()
         visited_map = {r["location_uuid"]: dict(r) for r in visited_rows}
 
-        # Also count parent bodies as visited if any child POI on them was visited
-        expanded = dict(visited_map)
+        # Roll up visits & most recent timestamp onto parent planets/moons
+        expanded: dict[str, dict[str, Any]] = {
+            uid: dict(info) for uid, info in visited_map.items()
+        }
         for uid, info in visited_map.items():
             loc = self.catalog.by_uuid.get(uid)
             while loc and loc.get("parent_uuid"):
@@ -1042,9 +1165,16 @@ class FlightRecorder:
                 if p_uid not in expanded:
                     expanded[p_uid] = {
                         "location_uuid": p_uid,
-                        "visits": info["visits"],
+                        "visits": int(info["visits"]),
                         "last_visit_ms": info["last_visit_ms"],
                     }
+                else:
+                    expanded[p_uid]["visits"] = int(expanded[p_uid]["visits"]) + int(info["visits"])
+                    if info["last_visit_ms"] and (
+                        not expanded[p_uid]["last_visit_ms"]
+                        or info["last_visit_ms"] > expanded[p_uid]["last_visit_ms"]
+                    ):
+                        expanded[p_uid]["last_visit_ms"] = info["last_visit_ms"]
                 loc = self.catalog.by_uuid.get(p_uid)
 
         targets = self.catalog.get_passport_targets()
@@ -1060,6 +1190,9 @@ class FlightRecorder:
                 is_v = v is not None
                 if is_v:
                     sys_visited += 1
+                v_count = int(v["visits"]) if v else 0
+                last_ms = v["last_visit_ms"] if v else None
+                vibrancy, age_hours = self._compute_vibrancy(v_count, last_ms, now_ms)
                 entries.append(
                     {
                         "uuid": loc["uuid"],
@@ -1069,8 +1202,10 @@ class FlightRecorder:
                             "name", ""
                         ),
                         "visited": is_v,
-                        "visits": v["visits"] if v else 0,
-                        "last_visit_ms": v["last_visit_ms"] if v else None,
+                        "visits": v_count,
+                        "last_visit_ms": last_ms,
+                        "age_hours": age_hours,
+                        "vibrancy": vibrancy,
                     }
                 )
             total_targets += len(locs)
@@ -1091,10 +1226,14 @@ class FlightRecorder:
                    COALESCE(SUM(jumps_count), 0) AS total_jumps,
                    COALESCE(MAX(peak_g), 0) AS record_g
             FROM sessions
-            """
+            WHERE channel = ?
+            """,
+            (ch,),
         ).fetchone()
 
         return {
+            "channel": ch,
+            "major_version": self.catalog.current_major_version(ch),
             "overall": {
                 "visited": total_visited,
                 "total": total_targets,
@@ -1107,7 +1246,7 @@ class FlightRecorder:
     def export_all(self) -> dict[str, Any]:
         return {
             "exported_at_ms": int(time.time() * 1000),
-            "sessions": self.list_sessions(limit=500),
+            "sessions": self.list_sessions(limit=500, scope="all_envs"),
             "map_overlay": self.get_map_overlay_data(),
             "passport": self.get_passport(),
         }

@@ -247,6 +247,7 @@ async def api_health() -> dict[str, Any]:
         "status": runtime.conn.status,
         "starmap_channel": runtime.catalog.channel,
         "starmap_version": runtime.catalog.meta.get("game_version", ""),
+        "starmap_major_version": runtime.catalog.current_major_version(),
         "catalog_count": len(runtime.catalog.locations),
         "systems": runtime.catalog.systems,
         "ws_clients": len(runtime.clients),
@@ -374,6 +375,8 @@ async def api_starmap_channel(body: ChannelSwitchRequest) -> dict[str, Any]:
     runtime.config.starmap_channel = ch
     save_config(runtime.config)
     runtime.catalog.load(ch)
+    # Separate new telemetry into a clean sortie tagged with the switched environment & major version
+    runtime.recorder.start_new_session()
     return {
         "ok": True,
         "channel": runtime.catalog.channel,
@@ -408,10 +411,24 @@ async def api_starmap_import(body: CustomImportRequest) -> dict[str, Any]:
 
 
 @app.get("/api/sessions")
-async def api_sessions(limit: int = 40) -> dict[str, Any]:
+async def api_sessions(
+    limit: int = 60,
+    scope: str = "current",
+    channel: str | None = None,
+) -> dict[str, Any]:
+    ch = (channel or runtime.catalog.channel or "live").lower()
+    if ch not in ("live", "ptu"):
+        ch = runtime.catalog.channel
+    sc = scope if scope in ("current", "historic", "all") else "current"
+    counts = runtime.recorder.count_sessions_by_scope(channel=ch)
     return {
         "active_session_id": runtime.recorder.active_session_id,
-        "sessions": runtime.recorder.list_sessions(limit=limit),
+        "channel": ch,
+        "scope": sc,
+        "current_version": counts["current_version"],
+        "current_count": counts["current_count"],
+        "historic_count": counts["historic_count"],
+        "sessions": runtime.recorder.list_sessions(limit=limit, channel=ch, scope=sc),
     }
 
 
@@ -424,8 +441,11 @@ async def api_session_detail(session_id: int) -> dict[str, Any]:
 
 
 @app.get("/api/passport")
-async def api_passport() -> dict[str, Any]:
-    return runtime.recorder.get_passport()
+async def api_passport(channel: str | None = None) -> dict[str, Any]:
+    ch = (channel or runtime.catalog.channel or "live").lower()
+    if ch not in ("live", "ptu"):
+        ch = runtime.catalog.channel
+    return runtime.recorder.get_passport(channel=ch)
 
 
 @app.get("/api/data/export")

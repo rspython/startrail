@@ -100,6 +100,12 @@ def _norm(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (text or "").lower())
 
 
+def extract_major_version(raw: str | None) -> str:
+    """Extract clean major/minor/patch version (e.g. '4.10.3' or '5.0.0'), ignoring build IDs."""
+    m = re.search(r"(\d+\.\d+(?:\.\d+)?)", raw or "")
+    return m.group(1) if m else ""
+
+
 def _normalize_wiki_locations(raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
     cleaned: list[dict[str, Any]] = []
     for x in raw:
@@ -166,6 +172,7 @@ class StarmapCatalog:
                 "available": True,
                 "count": raw.get("count", len(raw.get("locations", []))),
                 "game_version": raw.get("game_version") or "Unknown",
+                "major_version": extract_major_version(raw.get("game_version")) or "Unknown",
                 "wiki_build": raw.get("wiki_build") or "",
                 "source": raw.get("source") or WIKI_POSITIONS_URL,
                 "synced_at": raw.get("synced_at") or "",
@@ -173,7 +180,15 @@ class StarmapCatalog:
                 "is_custom_import": bool(raw.get("is_custom_import", False)),
             }
         except Exception:
-            return {"channel": channel, "available": False, "count": 0, "game_version": "Error"}
+            return {"channel": channel, "available": False, "count": 0, "game_version": "Error", "major_version": ""}
+
+    def current_major_version(self, channel: str | None = None) -> str:
+        """Return the current major version (e.g. '4.10.3' or '5.0.0') for the given or active channel."""
+        ch = (channel or self.channel or "live").lower()
+        if ch == self.channel and self.meta.get("game_version"):
+            return extract_major_version(self.meta.get("game_version"))
+        summary = self.get_channel_summary(ch)
+        return extract_major_version(summary.get("game_version"))
 
     def load(self, channel: str | None = None) -> None:
         if channel in ("live", "ptu"):
@@ -194,9 +209,11 @@ class StarmapCatalog:
 
         raw = json.loads(path.read_text(encoding="utf-8"))
         self.source = raw.get("source", WIKI_POSITIONS_URL)
+        gv = raw.get("game_version") or ("5.0.0-PTU" if self.channel == "ptu" else "4.10.3-LIVE")
         self.meta = {
             "channel": self.channel,
-            "game_version": raw.get("game_version") or "4.10.3-LIVE",
+            "game_version": gv,
+            "major_version": extract_major_version(gv),
             "wiki_build": raw.get("wiki_build") or "",
             "synced_at": raw.get("synced_at") or "",
             "ptu_additions": raw.get("ptu_additions", 0),
