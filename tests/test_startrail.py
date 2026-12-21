@@ -588,3 +588,158 @@ def test_hurston_om_jump_does_not_snap_back_to_takeoff_and_radar_alt_filtering(t
     assert rec.get_map_overlay_data(scope="session")["visited"] == []
     assert len(rec.get_map_overlay_data(scope="all")["visited"]) >= 1
     rec.close()
+
+
+def test_dogleg_qt_waypoint_and_ctd_session_grace(tmp_path: Path) -> None:
+    catalog = StarmapCatalog(channel="live")
+    rec = FlightRecorder(catalog, db_path=tmp_path / "dogleg.db")
+    base_ms = 1_762_000_000_000
+
+    gw = catalog.match_name("Stanton Gateway", system_hint="nyx")
+    nyx1 = catalog.match_name("Nyx I", system_hint="nyx")
+    levski = catalog.match_name("Levski", system_hint="nyx")
+    assert gw and nyx1 and levski
+
+    # 1. Start at Stanton Gateway in Nyx
+    rec.ingest(
+        {
+            "source": "live",
+            "timestamp_ms": base_ms,
+            "actor": {
+                "player_name": "Pilot",
+                "location": {
+                    "hierarchy": [
+                        {"id": "nyx", "display_name": "Nyx"},
+                        {"id": "stanton_gw", "display_name": "Stanton Gateway"},
+                    ],
+                },
+            },
+            "vehicle": {"name": "Zeus ES", "speed": 10.0, "quantum": {"state": "IDLE"}},
+            "events": [],
+        }
+    )
+    orig_sid = rec.active_session_id
+    assert orig_sid is not None
+
+    # 2. Begin QT toward Levski (20 Gm total), advance to 8 Gm remaining (60% traveled)
+    rec.ingest(
+        {
+            "source": "live",
+            "timestamp_ms": base_ms + 2_000,
+            "actor": {"player_name": "Pilot", "location": {"hierarchy": [{"id": "nyx", "display_name": "Nyx"}]}},
+            "vehicle": {
+                "name": "Zeus ES",
+                "speed": 0.0,
+                "quantum": {
+                    "state": "TRAVELING",
+                    "destination": {"id": "levski", "display_name": "Levski"},
+                    "remaining_distance_m": 20_000_000_000.0,
+                },
+            },
+            "events": [],
+        }
+    )
+    rec.ingest(
+        {
+            "source": "live",
+            "timestamp_ms": base_ms + 32_000,
+            "actor": {"player_name": "Pilot", "location": {"hierarchy": [{"id": "nyx", "display_name": "Nyx"}]}},
+            "vehicle": {
+                "name": "Zeus ES",
+                "speed": 0.0,
+                "quantum": {
+                    "state": "TRAVELING",
+                    "destination": {"id": "levski", "display_name": "Levski"},
+                    "remaining_distance_m": 8_000_000_000.0,
+                },
+            },
+            "events": [],
+        }
+    )
+
+    # 3. Simulate a 6-minute CTD recovery gap (360s < 15 min grace window!) and drop out mid-QT to dog-leg!
+    m_drop = rec.ingest(
+        {
+            "source": "live",
+            "timestamp_ms": base_ms + 392_000,
+            "actor": {"player_name": "Pilot", "location": {"hierarchy": [{"id": "nyx", "display_name": "Nyx"}]}},
+            "vehicle": {"name": "Zeus ES", "speed": 0.0, "quantum": {"state": "COOLDOWN"}},
+            "events": [],
+        }
+    )
+    # Same session preserved across 6-minute CTD!
+    assert rec.active_session_id == orig_sid
+    assert m_drop["position_fix"] == "deep_space_waypoint"
+    assert m_drop["waypoint_xyz"] is not None
+    wx, wy, wz = m_drop["waypoint_xyz"]
+    # Exact 60% interpolated point between Stanton Gateway and Levski
+    assert abs(wx - (gw["x"] + (levski["x"] - gw["x"]) * 0.6)) < 1.0
+    assert abs(wy - (gw["y"] + (levski["y"] - gw["y"]) * 0.6)) < 1.0
+
+    # 4. Now dog-leg from the drop-out waypoint to Nyx I
+    m_leg2 = rec.ingest(
+        {
+            "source": "live",
+            "timestamp_ms": base_ms + 400_000,
+            "actor": {"player_name": "Pilot", "location": {"hierarchy": [{"id": "nyx", "display_name": "Nyx"}]}},
+            "vehicle": {
+                "name": "Zeus ES",
+                "speed": 0.0,
+                "quantum": {
+                    "state": "TRAVELING",
+                    "destination": {"id": "nyx_i", "display_name": "Nyx I"},
+                    "remaining_distance_m": 15_000_000_000.0,
+                },
+            },
+            "events": [],
+        }
+    )
+    assert m_leg2["position_fix"] == "qt_interpolated"
+    assert m_leg2["qt_origin_xyz"] is not None
+    assert abs(m_leg2["qt_origin_xyz"][0] - wx) < 1.0
+
+    rec.ingest(
+        {
+            "source": "live",
+            "timestamp_ms": base_ms + 430_000,
+            "actor": {"player_name": "Pilot", "location": {"hierarchy": [{"id": "nyx", "display_name": "Nyx"}]}},
+            "vehicle": {
+                "name": "Zeus ES",
+                "speed": 0.0,
+                "quantum": {
+                    "state": "TRAVELING",
+                    "destination": {"id": "nyx_i", "display_name": "Nyx I"},
+                    "remaining_distance_m": 100_000.0,
+                },
+            },
+            "events": [],
+        }
+    )
+    rec.ingest(
+        {
+            "source": "live",
+            "timestamp_ms": base_ms + 432_000,
+            "actor": {
+                "player_name": "Pilot",
+                "location": {
+                    "hierarchy": [
+                        {"id": "nyx", "display_name": "Nyx"},
+                        {"id": "nyx_i", "display_name": "Nyx I"},
+                    ],
+                },
+            },
+            "vehicle": {"name": "Zeus ES", "speed": 50.0, "quantum": {"state": "COOLDOWN"}},
+            "events": [],
+        }
+    )
+
+    ov = rec.get_map_overlay_data(scope="session")
+    assert len(ov["arcs"]) == 2
+    # Most recent first: leg2 (Dog-Leg -> Nyx I) starts right where leg1 (Stanton Gateway -> Dog-Leg) ended!
+    leg2, leg1 = ov["arcs"][0], ov["arcs"][1]
+    assert leg1["dest_uuid"] is None
+    assert abs(leg1["dest_x"] - wx) < 1.0
+    assert leg2["origin_uuid"] is None
+    assert abs(leg2["origin_x"] - wx) < 1.0
+    assert leg2["dest_uuid"] == nyx1["uuid"]
+    rec.close()

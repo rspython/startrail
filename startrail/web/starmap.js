@@ -296,9 +296,9 @@ export class StarmapCanvas {
       return { regime: "planet_orbit", mpp: Math.max(2200, bodyR / 105), tilt: 0.62 };
     }
 
-    // 3. Approximate jurisdiction sector in deep space -> wide sector view
-    if (pos.approxRegion) {
-      return { regime: "space", mpp: Math.min(sysDefault, 3.2e7), tilt: 0.68 };
+    // 3. Approximate jurisdiction sector OR Dog-Leg deep-space waypoint -> wide space view
+    if (pos.approxRegion || pos.atWaypoint) {
+      return { regime: "space", mpp: Math.min(sysDefault, 5.5e7), tilt: 0.68 };
     }
 
     const node = pos.node || null;
@@ -591,13 +591,42 @@ export class StarmapCanvas {
       "wheel",
       (e) => {
         e.preventDefault();
+        const rect = this.canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+
+        const oldMpp = this.targetCam.mpp;
         const factor = e.deltaY > 0 ? 1.24 : 1 / 1.24;
         // Deep continuous zoom from 420 Mm/px all the way down to 3 m/px local aviation scale!
-        this.targetCam.mpp = Math.max(3, Math.min(4.2e8, this.targetCam.mpp * factor));
+        const newMpp = Math.max(3, Math.min(4.2e8, oldMpp * factor));
+        if (newMpp === oldMpp) return;
+
+        // Keep the exact world point under the mouse cursor pinned as we zoom!
+        const dxScreen = mx - this.width * 0.5;
+        const dyScreen = this.height * 0.48 - my;
+        const offCenter = Math.hypot(dxScreen, dyScreen) > 45;
+
         if (this.followShip) {
-          // Respect manual wheel zoom within current flight regime; auto-zoom resumes on next regime change
-          this._manualZoomLocked = true;
+          if (e.deltaY < 0 && offCenter) {
+            // Zooming IN toward an off-center point on the map: disengage Follow so we zoom right to the cursor
+            this.followShip = false;
+            this.onFollowChange(false);
+          } else {
+            // Respect manual wheel zoom within current flight regime; auto-zoom resumes on next regime change
+            this._manualZoomLocked = true;
+          }
         }
+
+        if (!this.followShip) {
+          const drx = dxScreen * (oldMpp - newMpp);
+          const dry = (dyScreen * (oldMpp - newMpp)) / Math.max(0.22, this.targetCam.tilt);
+          const cosY = Math.cos(this.targetCam.yaw);
+          const sinY = Math.sin(this.targetCam.yaw);
+          this.targetCam.cx += drx * cosY - dry * sinY;
+          this.targetCam.cy += drx * sinY + dry * cosY;
+        }
+
+        this.targetCam.mpp = newMpp;
         this._needsImmediateRender = true;
       },
       { passive: false }
@@ -719,7 +748,7 @@ export class StarmapCanvas {
       }
     }
 
-    // 2. Standard inter-body Quantum Jump (also supports originating from an Orbital Marker!)
+    // 2. Standard inter-body Quantum Jump (supports originating from an Orbital Marker OR a mid-QT Dog-Leg waypoint!)
     if (this.liveMeta.qt_active && this.liveMeta.qt_dest_uuid) {
       const b = this.byUuid.get(this.liveMeta.qt_dest_uuid);
       if (b) {
@@ -727,6 +756,13 @@ export class StarmapCanvas {
         if (this.liveMeta.qt_origin_om && this.liveMeta.qt_origin_body_uuid) {
           const oBody = this.byUuid.get(this.liveMeta.qt_origin_body_uuid);
           a = this._omWorldPos(oBody, this.liveMeta.qt_origin_om);
+        }
+        if (!a && Array.isArray(this.liveMeta.qt_origin_xyz) && this.liveMeta.qt_origin_xyz.length === 3) {
+          a = {
+            x: this.liveMeta.qt_origin_xyz[0],
+            y: this.liveMeta.qt_origin_xyz[1],
+            z: this.liveMeta.qt_origin_xyz[2],
+          };
         }
         if (!a && this.liveMeta.qt_origin_uuid) {
           const cand = this.byUuid.get(this.liveMeta.qt_origin_uuid);
@@ -792,6 +828,19 @@ export class StarmapCanvas {
           node: body,
         };
       }
+    }
+
+    // 3b. Holding at a mid-QT Dog-Leg drop-out waypoint in deep space
+    if (fix === "deep_space_waypoint" && Array.isArray(this.liveMeta.waypoint_xyz) && this.liveMeta.waypoint_xyz.length === 3) {
+      return {
+        x: this.liveMeta.waypoint_xyz[0],
+        y: this.liveMeta.waypoint_xyz[1],
+        z: this.liveMeta.waypoint_xyz[2],
+        inQt: false,
+        onSurface: false,
+        atWaypoint: true,
+        waypointLabel: this.liveMeta.location_name || "DOG-LEG WAYPOINT",
+      };
     }
 
     // If flying around a planet/outpost, place the live ship at its real dead-reckoned 3D track tip!
@@ -1445,8 +1494,12 @@ export class StarmapCanvas {
     const pulsePhase = (timeMs * 0.00042) % 1;
     for (const arc of this.arcs) {
       if ((arc.system_name || "").toLowerCase() !== this.system) continue;
-      const a = this.byUuid.get(arc.origin_uuid);
-      const b = this.byUuid.get(arc.dest_uuid);
+      const a =
+        (arc.origin_uuid ? this.byUuid.get(arc.origin_uuid) : null) ||
+        (arc.origin_x != null ? { x: arc.origin_x, y: arc.origin_y, z: arc.origin_z || 0 } : null);
+      const b =
+        (arc.dest_uuid ? this.byUuid.get(arc.dest_uuid) : null) ||
+        (arc.dest_x != null ? { x: arc.dest_x, y: arc.dest_y, z: arc.dest_z || 0 } : null);
       if (!a || !b) continue;
 
       const pa = this.project(a.x, a.y, a.z);
@@ -1472,6 +1525,17 @@ export class StarmapCanvas {
       ctx.strokeStyle = "rgba(244, 184, 96, 0.85)";
       ctx.lineWidth = weight;
       ctx.stroke();
+
+      // Mark dog-leg mid-QT drop-out vertices with a crisp hollow diamond so bent routes read clearly
+      if (!arc.dest_uuid) {
+        ctx.save();
+        ctx.translate(pb.sx, pb.sy);
+        ctx.rotate(Math.PI / 4);
+        ctx.strokeStyle = "#F4B860";
+        ctx.lineWidth = 1.4;
+        ctx.strokeRect(-3.5, -3.5, 7, 7);
+        ctx.restore();
+      }
 
       const t = pulsePhase;
       const inv = 1 - t;
@@ -1749,11 +1813,13 @@ export class StarmapCanvas {
       ? ` · INBOUND ${formatDistance(pos.remainingM)}`
       : pos.atOrbitalMarker && pos.omLabel
         ? ` · ${pos.omLabel}`
-        : pos.onSurface && effAlt != null
-          ? ` · ${Math.round(effAlt)}m`
-          : pos.departed
-            ? " · DEPARTING"
-            : "";
+        : pos.atWaypoint
+          ? " · MID-QT"
+          : pos.onSurface && effAlt != null
+            ? ` · ${Math.round(effAlt)}m`
+            : pos.departed
+              ? " · DEPARTING"
+              : "";
     ctx.font = '500 10.5px "Exo 2", sans-serif';
     ctx.fillStyle = pos.inQt ? "#52C8FF" : "#4DE0A5";
     ctx.fillText(`${shipLabel}${suffix}`, p.sx + 13, p.sy - 13);

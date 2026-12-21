@@ -43,6 +43,43 @@ export const VOICE_PERSONAS = {
   },
 };
 
+const ROMAN_MAP = {
+  I: "1",
+  II: "2",
+  III: "3",
+  IV: "4",
+  V: "5",
+  VI: "6",
+  VII: "7",
+  VIII: "8",
+  IX: "9",
+  X: "10",
+  XI: "11",
+  XII: "12",
+};
+
+const SC_ROMAN_PREFIX =
+  "Nyx|Pyro|Stanton|Terra|Castra|Magnus|Odin|Vega|Hadrian|Hades|Ellis|Sol|Kilian|Davien|Ferron|Nexus|Baker|Centauri|Tayac|Tiber|Horus|Goss|Kiel|Osiris|Delamar|Crusader|Hurston|ArcCorp|microTech|Sector|Zone|Pad|Bay|Deck|Tier|Level|Mark|Mk";
+
+/** Convert Star Citizen Roman numerals (e.g. 'Nyx I', 'Pyro VI', 'Mk II') into spoken numbers for TTS. */
+export function normalizeSpeechText(text) {
+  if (!text) return "";
+  let out = String(text);
+  // 1. Expand "Mk" / "MK" followed by Roman numeral or digits -> "Mark <N>"
+  out = out.replace(/\bMk\.?\s+(XII|XI|IX|VIII|VII|VI|IV|III|II|I|V|X)\b/gi, (_, r) => {
+    return `Mark ${ROMAN_MAP[r.toUpperCase()] || r}`;
+  });
+  out = out.replace(/\bMk\.?\s+(\d+)\b/gi, "Mark $1");
+  // 2. Star Citizen star systems, bodies & designations with single- or multi-char Roman numerals (e.g. Nyx I, Pyro V, Pyro VI)
+  const scRe = new RegExp(`\\b(${SC_ROMAN_PREFIX})\\s+(XII|XI|IX|VIII|VII|VI|IV|III|II|I|V|X)\\b`, "gi");
+  out = out.replace(scRe, (_, prefix, rom) => `${prefix} ${ROMAN_MAP[rom.toUpperCase()] || rom}`);
+  // 3. Any remaining unambiguous multi-char Roman numerals after a word (II, III, IV, VI, VII, VIII, IX, XI, XII)
+  out = out.replace(/(\b[A-Za-z]{2,})\s+(XII|XI|IX|VIII|VII|VI|IV|III|II)\b/g, (_, word, rom) => {
+    return `${word} ${ROMAN_MAP[rom] || rom}`;
+  });
+  return out;
+}
+
 export class CoPilotAudio {
   constructor() {
     this.ctx = null;
@@ -293,7 +330,8 @@ export class CoPilotAudio {
     const next = this.queue.shift();
     if (!next) return;
 
-    const utter = new SpeechSynthesisUtterance(next.text);
+    const spokenText = normalizeSpeechText(next.text);
+    const utter = new SpeechSynthesisUtterance(spokenText);
     const voice = this._pickVoice();
     if (voice) utter.voice = voice;
 
