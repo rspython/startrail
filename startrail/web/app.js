@@ -128,12 +128,27 @@ function notifyWsAudio(armed) {
   }
 }
 
-function ensureAudioArmed() {
+function syncAudioPill() {
+  const armBtn = $("btn-audio-arm");
+  const lbl = $("audio-arm-label");
+  if (!armBtn || !lbl) return;
+  armBtn.classList.toggle("armed", audio.armed && audio.unlocked);
+  armBtn.classList.toggle("pending", audio.armed && !audio.unlocked);
   if (!audio.armed) {
-    audio.arm(true);
-    $("btn-audio-arm").classList.add("armed");
-    $("audio-arm-label").textContent = "Voice Armed";
+    lbl.textContent = "Arm Voice";
+    armBtn.title = "Voice muted — click to arm GPWS and Co-Pilot audio";
+  } else if (!audio.unlocked) {
+    lbl.textContent = "Click to Unlock Voice";
+    armBtn.title = "Browser autoplay holds audio until your first click anywhere in this tab";
+  } else {
+    lbl.textContent = "Voice Armed";
+    armBtn.title = "Voice armed — click to mute GPWS and Co-Pilot audio";
   }
+}
+
+function ensureAudioArmed() {
+  audio.arm(true, { fromGesture: true });
+  syncAudioPill();
   notifyWsAudio(true);
 }
 
@@ -1120,8 +1135,7 @@ function connectWebSocket() {
     } else if (msg.type === "audio_disarmed") {
       if (audio.armed) {
         audio.arm(false);
-        $("btn-audio-arm").classList.remove("armed");
-        $("audio-arm-label").textContent = "Arm Voice";
+        syncAudioPill();
       }
     } else if (msg.type === "data_cleared") {
       loadStarmap(currentSystem);
@@ -1144,19 +1158,25 @@ async function init() {
   });
 
   const armBtn = $("btn-audio-arm");
-  // Armed by default: claim audio ownership silently and unlock Web Audio on load / first gesture
-  audio.arm(true, { silent: true });
-  armBtn.classList.toggle("armed", audio.armed);
-  $("audio-arm-label").textContent = audio.armed ? "Voice Armed" : "Arm Voice";
-  armBtn.onclick = () => {
-    const armed = audio.arm(!audio.armed);
-    armBtn.classList.toggle("armed", armed);
-    $("audio-arm-label").textContent = armed ? "Voice Armed" : "Arm Voice";
-    notifyWsAudio(armed);
+  // Armed by default: unlocks automatically if browser permits autoplay, or on the first click anywhere in the tab
+  audio.onStateChange = () => {
+    syncAudioPill();
+    if (audio.armed && audio.unlocked) notifyWsAudio(true);
   };
-  audio.onDisarmCallback = () => {
-    armBtn.classList.remove("armed");
-    $("audio-arm-label").textContent = "Arm Voice";
+  audio.onDisarmCallback = () => syncAudioPill();
+  audio.arm(true, { silent: true, fromGesture: false });
+  syncAudioPill();
+  armBtn.onclick = () => {
+    // If armed-but-locked by browser autoplay, one click unlocks it (no disarm+rearm needed!)
+    if (audio.armed && !audio.unlocked) {
+      audio.unlockFromGesture({ playPip: true });
+      notifyWsAudio(true);
+      syncAudioPill();
+      return;
+    }
+    const armed = audio.arm(!audio.armed, { fromGesture: true });
+    syncAudioPill();
+    notifyWsAudio(armed);
   };
 
   // Startup version update prompt actions

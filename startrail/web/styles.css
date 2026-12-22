@@ -193,6 +193,11 @@ html, body {
   background: var(--holo-soft);
   border-color: rgba(82, 200, 255, 0.45);
 }
+.audio-pill.pending {
+  color: var(--gold);
+  background: rgba(244, 184, 96, 0.10);
+  border-color: rgba(244, 184, 96, 0.48);
+}
 .audio-wave {
   display: inline-flex;
   align-items: center;

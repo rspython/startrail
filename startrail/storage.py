@@ -249,7 +249,10 @@ class FlightRecorder:
         self._qt_system: str = ""
         self._qt_start_dist_m: float = 0.0
         self._qt_last_rem_m: float = 0.0
+        self._qt_start_eta_s: float = 0.0
+        self._qt_last_eta_s: float = 0.0
         self._qt_ship: str = ""
+        self._last_align_dest: dict[str, Any] | None = None
         self._current_om_label: str | None = None
         self._current_om_body_uuid: str | None = None
         self._deep_space_wp: dict[str, Any] | None = None  # Exact interpolated 3D dog-leg drop-out point
@@ -515,8 +518,28 @@ class FlightRecorder:
         # 2. Quantum Jump tracking
         qt_state = qt.get("state")
         dest_obj = qt.get("destination")
+        if dest_obj and (dest_obj.get("display_name") or dest_obj.get("id")):
+            self._last_align_dest = dest_obj
         if qt_state == "TRAVELING":
             rem = float(qt.get("remaining_distance_m") or 0.0)
+            eta = float(qt.get("eta_seconds") or 0.0)
+            eff_dest = dest_obj if (dest_obj and (dest_obj.get("display_name") or dest_obj.get("id"))) else self._last_align_dest
+
+            def _resolve_dest(d_obj: dict[str, Any] | None, sys_h: str | None) -> tuple[str | None, dict[str, Any] | None, str]:
+                d_name = (d_obj.get("display_name") or d_obj.get("id") or "") if d_obj else ""
+                d_id = (d_obj.get("id") or "") if d_obj else ""
+                om_l = _parse_om_label(d_name) or _parse_om_label(d_id)
+                if om_l:
+                    return om_l, None, d_name or om_l
+                d_node = None
+                for cand_str in (d_name, d_id):
+                    if cand_str:
+                        hit = self.catalog.match_name(cand_str, system_hint=sys_h)
+                        if hit and hit.get("type") != "Star":
+                            d_node = hit
+                            break
+                return None, d_node, (d_node["name"] if d_node else (d_name or "Unknown Destination"))
+
             if not self._qt_active:
                 self._qt_active = True
                 self._qt_started_ms = now_ms
@@ -558,15 +581,13 @@ class FlightRecorder:
                 self._current_om_label = None
                 self._current_om_body_uuid = None
 
-                dest_name = dest_obj["display_name"] if dest_obj else "Unknown Destination"
                 sys_hint = (
                     (wp.get("system") if wp else None)
                     or (origin_node.get("system") if origin_node else None)
                     or self._current_system
                     or None
                 )
-                om_label = _parse_om_label(dest_name)
-                dest_node = None if om_label else self.catalog.match_name(dest_name, system_hint=sys_hint)
+                om_label, dest_node, resolved_name = _resolve_dest(eff_dest, sys_hint)
                 self._qt_dest_om = om_label
                 self._qt_dest_body_uuid = prev_body_uid if om_label else None
                 self._qt_dest_uuid = dest_node["uuid"] if dest_node else None
@@ -579,7 +600,7 @@ class FlightRecorder:
                     body_node = self.catalog.by_uuid.get(prev_body_uid)
                     self._qt_dest_name = f"{body_node['name']} {om_label}" if body_node else om_label
                 else:
-                    self._qt_dest_name = dest_node["name"] if dest_node else dest_name
+                    self._qt_dest_name = resolved_name
                 self._qt_system = (
                     (dest_node.get("system") if dest_node else None)
                     or (
@@ -591,22 +612,45 @@ class FlightRecorder:
                 )
                 self._qt_start_dist_m = rem
                 self._qt_last_rem_m = rem
+                self._qt_start_eta_s = eta
+                self._qt_last_eta_s = eta
                 self._qt_ship = vehicle.get("name") or ""
-                if self._qt_start_dist_m <= 0 and self._qt_origin_xyz and self._qt_dest_xyz:
-                    self._qt_start_dist_m = math.sqrt(
+                if self._qt_origin_xyz and self._qt_dest_xyz:
+                    cat_d = math.sqrt(
                         (self._qt_dest_xyz[0] - self._qt_origin_xyz[0]) ** 2
                         + (self._qt_dest_xyz[1] - self._qt_origin_xyz[1]) ** 2
                         + (self._qt_dest_xyz[2] - self._qt_origin_xyz[2]) ** 2
                     )
+                    if self._qt_start_dist_m <= 0:
+                        self._qt_start_dist_m = cat_d
                 # If we started mid-jump from deep space, recenter onto the inbound QT fix
                 if self._qt_origin_xyz is None and dest_node is not None:
                     self._recenter_seq += 1
                     self._recenter_reason = "qt_inbound"
             else:
                 self._qt_last_active_ms = now_ms
+                # If destination arrived a frame or two after TRAVELING started, resolve it now!
+                if not self._qt_dest_uuid and not self._qt_dest_om and eff_dest:
+                    om_label, dest_node, resolved_name = _resolve_dest(eff_dest, self._qt_system or self._current_system)
+                    if om_label and self._qt_origin_body_uuid:
+                        self._qt_dest_om = om_label
+                        self._qt_dest_body_uuid = self._qt_origin_body_uuid
+                        body_node = self.catalog.by_uuid.get(self._qt_origin_body_uuid)
+                        self._qt_dest_name = f"{body_node['name']} {om_label}" if body_node else om_label
+                    elif dest_node:
+                        self._qt_dest_uuid = dest_node["uuid"]
+                        self._qt_dest_name = dest_node["name"]
+                        self._qt_dest_xyz = (float(dest_node["x"]), float(dest_node["y"]), float(dest_node["z"]))
+                        if dest_node.get("system"):
+                            self._qt_system = dest_node["system"]
                 if rem > self._qt_start_dist_m:
                     self._qt_start_dist_m = rem
-                self._qt_last_rem_m = rem
+                if rem > 0:
+                    self._qt_last_rem_m = rem
+                if eta > self._qt_start_eta_s:
+                    self._qt_start_eta_s = eta
+                if eta > 0:
+                    self._qt_last_eta_s = eta
         elif self._qt_active:
             # Quantum jump completed (or cut short for a dog-leg / interdiction / CTD)!
             end_ms = self._qt_last_active_ms or now_ms
@@ -872,10 +916,17 @@ class FlightRecorder:
 
         # Return live map interpolation metadata for the UI (never snaps deep-space pilot into the star!)
         qt_progress = None
-        if self._qt_active and self._qt_start_dist_m > 0:
-            qt_progress = max(
-                0.0, min(1.0, 1.0 - (self._qt_last_rem_m / self._qt_start_dist_m))
-            )
+        if self._qt_active:
+            if self._qt_start_dist_m > 0 and self._qt_last_rem_m > 0:
+                qt_progress = max(
+                    0.0, min(1.0, 1.0 - (self._qt_last_rem_m / self._qt_start_dist_m))
+                )
+            elif self._qt_start_eta_s > 0:
+                qt_progress = max(
+                    0.0, min(1.0, 1.0 - (self._qt_last_eta_s / self._qt_start_eta_s))
+                )
+            else:
+                qt_progress = 0.0
 
         effective_system = (
             (self._qt_system if self._qt_active and self._qt_system else None)
@@ -955,6 +1006,12 @@ class FlightRecorder:
             ),
             "qt_progress": qt_progress,
             "qt_remaining_m": self._qt_last_rem_m if self._qt_active else None,
+            "qt_traveled_m": (
+                max(0.0, self._qt_start_dist_m - self._qt_last_rem_m)
+                if self._qt_active and self._qt_start_dist_m > 0
+                else None
+            ),
+            "qt_dest_name": self._qt_dest_name if self._qt_active else None,
             "dr_anchor_uuid": self._dr_anchor_uuid,
             "dr_body_uuid": self._dr_body_uuid,
             "dr_dx_m": round(self._dr_x, 1),

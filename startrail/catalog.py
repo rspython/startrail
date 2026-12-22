@@ -252,6 +252,35 @@ class StarmapCatalog:
         if not key:
             return None
         key = UEX_ALIASES.get(key, key)
+
+        # Smart Jump Point / Gateway resolver (e.g. 'Nyx Jump Point', 'Stanton - Nyx Jump Point', 'Nyx Gateway')
+        low = name.lower()
+        if any(tok in low for tok in ("jump point", "jump gate", "gateway", "jumppoint", "jumpgate")):
+            sh = (system_hint or "").lower()
+            other_sys = None
+            for target_sys in ("nyx", "pyro", "stanton", "terra", "magnus", "castra"):
+                if target_sys != sh and target_sys in low:
+                    other_sys = target_sys
+                    break
+            if other_sys:
+                gw_hits: list[dict[str, Any]] = []
+                for loc in self.locations:
+                    if sh and loc.get("system") != sh:
+                        continue
+                    ln = loc["name"].lower()
+                    if "clinic" in ln or "wreck" in ln:
+                        continue
+                    if other_sys in ln and any(t in ln for t in ("gateway", "jump point", "jump gate")):
+                        gw_hits.append(loc)
+                if gw_hits:
+                    gw_hits.sort(
+                        key=lambda c: (
+                            bool(c.get("hidden")),
+                            0 if c.get("type") == "Manmade" else (1 if c.get("type") in ("Anomaly", "JumpPoint") else 2),
+                        )
+                    )
+                    return gw_hits[0]
+
         candidates = self.by_name_norm.get(key)
         if not candidates:
             for suffix in ("system", "orbit", "station", "harbor"):
@@ -260,11 +289,28 @@ class StarmapCatalog:
                     if candidates:
                         break
         if not candidates:
+            # Substring fallback: NEVER match a Star node (e.g. 'Stanton' inside 'Stanton - Nyx Jump Point')!
+            sub_hits: list[dict[str, Any]] = []
             for loc in self.locations:
+                if loc.get("type") == "Star":
+                    continue
+                if system_hint and loc.get("system") != system_hint.lower():
+                    continue
                 lk = _norm(loc["name"])
+                if not lk or len(lk) < 4:
+                    continue
                 if key == lk or (len(key) >= 4 and (key in lk or lk in key)):
-                    if not system_hint or loc.get("system") == system_hint.lower():
-                        return loc
+                    sub_hits.append(loc)
+            if sub_hits:
+                sub_hits.sort(
+                    key=lambda c: (
+                        bool(c.get("hidden")),
+                        "clinic" in c["name"].lower() or "wreck" in c["name"].lower(),
+                        c.get("type") not in MAJOR_TYPES,
+                        abs(len(_norm(c["name"])) - len(key)),
+                    )
+                )
+                return sub_hits[0]
             return None
         if system_hint:
             sh = system_hint.lower()

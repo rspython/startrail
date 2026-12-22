@@ -743,3 +743,65 @@ def test_dogleg_qt_waypoint_and_ctd_session_grace(tmp_path: Path) -> None:
     assert abs(leg2["origin_x"] - wx) < 1.0
     assert leg2["dest_uuid"] == nyx1["uuid"]
     rec.close()
+
+
+def test_jump_point_and_gateway_qt_matching_from_area18(tmp_path: Path) -> None:
+    catalog = StarmapCatalog(channel="live")
+    # Every Stanton -> Nyx jump marker variant must resolve to Nyx Gateway (NEVER None or Stanton Star!)
+    for label in (
+        "Nyx Gateway",
+        "Nyx Jump Point",
+        "Stanton - Nyx Jump Point",
+        "Stanton-Nyx Jump Point",
+        "Nyx Gateway Station",
+        "Nyx Jump Gate",
+    ):
+        hit = catalog.match_name(label, system_hint="stanton")
+        assert hit is not None, f"Failed to match {label}"
+        assert hit["type"] != "Star", f"Wrongly matched Star for {label}"
+        assert hit["name"] == "Nyx Gateway"
+        assert hit["system"] == "stanton"
+
+    # Also test Area18 -> Nyx Jump Point with destination arriving 1 frame after TRAVELING starts
+    rec = FlightRecorder(catalog, db_path=tmp_path / "a18_nyxgw.db")
+    base_ms = 1_763_000_000_000
+    rec.ingest(
+        {
+            "source": "live",
+            "timestamp_ms": base_ms,
+            "actor": {
+                "player_name": "Pilot",
+                "location": {
+                    "hierarchy": [
+                        {"id": "stanton", "display_name": "Stanton"},
+                        {"id": "arccorp", "display_name": "ArcCorp"},
+                        {"id": "area18", "display_name": "Area18"},
+                    ],
+                },
+            },
+            "vehicle": {"name": "ARGO MOLE", "speed": 150.0, "altitude": 14_000.0, "quantum": {"state": "ALIGNING", "destination": {"id": "stanton_nyx_jp", "display_name": "Stanton - Nyx Jump Point"}}},
+            "events": [],
+        }
+    )
+    m_qt = rec.ingest(
+        {
+            "source": "live",
+            "timestamp_ms": base_ms + 2000,
+            "actor": {"player_name": "Pilot", "location": {"hierarchy": [{"id": "stanton", "display_name": "Stanton"}]}},
+            "vehicle": {
+                "name": "ARGO MOLE",
+                "speed": 0.0,
+                "quantum": {
+                    "state": "TRAVELING",
+                    "destination": None,  # momentarily unset on frame 1 -> falls back to ALIGNING target!
+                    "remaining_distance_m": 65_000_000_000.0,
+                },
+            },
+            "events": [],
+        }
+    )
+    assert m_qt["qt_active"] is True
+    assert m_qt["position_fix"] == "qt_interpolated"
+    assert m_qt["qt_dest_name"] == "Nyx Gateway"
+    assert m_qt["qt_dest_uuid"] is not None
+    rec.close()

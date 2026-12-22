@@ -84,6 +84,7 @@ export class CoPilotAudio {
   constructor() {
     this.ctx = null;
     this.armed = true; // Armed by default so GPWS & Betty callouts work immediately
+    this.unlocked = false; // Tracks whether browser autoplay gate has unlocked AudioContext + speechSynthesis
     this.config = {
       enabled: true,
       voice_persona: "betty",
@@ -106,6 +107,7 @@ export class CoPilotAudio {
     this._recentKeys = new Map(); // dedup guard: key|text -> ts_ms
     this._tabId = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     this.onDisarmCallback = null;
+    this.onStateChange = null;
 
     // Multi-tab single-voice coordination: arming in one tab automatically disarms other open StarTrail tabs
     if (typeof window !== "undefined" && "BroadcastChannel" in window) {
@@ -134,19 +136,46 @@ export class CoPilotAudio {
   }
 
   _installAutoUnlock() {
-    const unlock = () => {
-      if (this.armed) {
-        this._ensureContext();
-      }
-      if (this.ctx && this.ctx.state === "running") {
-        window.removeEventListener("pointerdown", unlock, true);
-        window.removeEventListener("keydown", unlock, true);
-        window.removeEventListener("touchstart", unlock, true);
-      }
+    this._unlockHandler = (e) => {
+      if (!this.armed) return;
+      // Let the arm button's own click handler unlock + play confirmation pip cleanly
+      if (e?.target?.closest?.("#btn-audio-arm")) return;
+      this.unlockFromGesture({ playPip: false });
     };
-    window.addEventListener("pointerdown", unlock, { capture: true, passive: true });
-    window.addEventListener("keydown", unlock, { capture: true, passive: true });
-    window.addEventListener("touchstart", unlock, { capture: true, passive: true });
+    window.addEventListener("pointerdown", this._unlockHandler, { capture: true, passive: true });
+    window.addEventListener("click", this._unlockHandler, { capture: true, passive: true });
+    window.addEventListener("keydown", this._unlockHandler, { capture: true, passive: true });
+    window.addEventListener("touchstart", this._unlockHandler, { capture: true, passive: true });
+  }
+
+  _removeAutoUnlock() {
+    if (!this._unlockHandler) return;
+    window.removeEventListener("pointerdown", this._unlockHandler, true);
+    window.removeEventListener("click", this._unlockHandler, true);
+    window.removeEventListener("keydown", this._unlockHandler, true);
+    window.removeEventListener("touchstart", this._unlockHandler, true);
+    this._unlockHandler = null;
+  }
+
+  /** Unlock both Web Audio and Chromium speechSynthesis inside a real user gesture. */
+  unlockFromGesture({ playPip = false } = {}) {
+    this._ensureContext();
+    if (typeof window !== "undefined" && "speechSynthesis" in window && !this.unlocked) {
+      try {
+        // Clear any wedged pre-gesture state and prime speechSynthesis inside user activation
+        window.speechSynthesis.cancel();
+        const primer = new SpeechSynthesisUtterance(" ");
+        primer.volume = 0;
+        primer.rate = 2;
+        window.speechSynthesis.speak(primer);
+      } catch (_) {}
+    }
+    const wasUnlocked = this.unlocked;
+    this.unlocked = true;
+    this._removeAutoUnlock();
+    if (this._bc) this._bc.postMessage({ type: "claim_audio", tabId: this._tabId });
+    if (playPip) this.playTone("info_pip");
+    if (!wasUnlocked && this.onStateChange) this.onStateChange();
   }
 
   onVoicesChanged(cb) {
@@ -193,15 +222,20 @@ export class CoPilotAudio {
     this.config = { ...this.config, ...cfg };
   }
 
-  arm(enable = true, { silent = false } = {}) {
+  arm(enable = true, { silent = false, fromGesture = false } = {}) {
     this.armed = enable;
     if (enable) {
-      this._ensureContext();
-      if (this._bc) this._bc.postMessage({ type: "claim_audio", tabId: this._tabId });
-      if (!silent) this.playTone("info_pip");
+      if (fromGesture) {
+        this.unlockFromGesture({ playPip: !silent });
+      } else {
+        this._ensureContext();
+        if (this._bc) this._bc.postMessage({ type: "claim_audio", tabId: this._tabId });
+        if (!silent && this.unlocked) this.playTone("info_pip");
+      }
     } else {
       this.stopAll();
     }
+    if (this.onStateChange) this.onStateChange();
     return this.armed;
   }
 
@@ -225,8 +259,25 @@ export class CoPilotAudio {
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         if (AudioCtx) this.ctx = new AudioCtx();
       }
-      if (this.ctx && this.ctx.state === "suspended") {
-        this.ctx.resume().catch(() => {});
+      if (this.ctx) {
+        if (this.ctx.state === "running") {
+          if (!this.unlocked) {
+            this.unlocked = true;
+            this._removeAutoUnlock();
+            if (this.onStateChange) this.onStateChange();
+          }
+        } else if (this.ctx.state === "suspended") {
+          this.ctx
+            .resume()
+            .then(() => {
+              if (this.ctx && this.ctx.state === "running" && !this.unlocked) {
+                this.unlocked = true;
+                this._removeAutoUnlock();
+                if (this.onStateChange) this.onStateChange();
+              }
+            })
+            .catch(() => {});
+        }
       }
     } catch (_) {}
   }
@@ -269,6 +320,8 @@ export class CoPilotAudio {
   dispatch(alert) {
     if (!this.armed || !this.config.enabled) return;
     this._ensureContext();
+    // Avoid calling speechSynthesis.speak() before Chromium user activation (which wedges TTS queue!)
+    if (!this.unlocked) return;
 
     // Deduplicate identical event/message bursts within 2.5s so an event never speaks twice
     const nowMs = Date.now();

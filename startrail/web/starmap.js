@@ -811,6 +811,36 @@ export class StarmapCanvas {
       }
     }
 
+    // 2b. Quantum Jump toward a dynamic/unknown marker (mission beacon, party member, etc.):
+    // Project outward from origin along heading by traveled distance so we STILL show active QT travel!
+    if (this.liveMeta.qt_active && !this.liveMeta.qt_dest_uuid && !this.liveMeta.qt_dest_om) {
+      let origin = null;
+      if (Array.isArray(this.liveMeta.qt_origin_xyz) && this.liveMeta.qt_origin_xyz.length === 3) {
+        origin = { x: this.liveMeta.qt_origin_xyz[0], y: this.liveMeta.qt_origin_xyz[1], z: this.liveMeta.qt_origin_xyz[2] };
+      } else if (this.liveMeta.qt_origin_uuid) {
+        const cand = this.byUuid.get(this.liveMeta.qt_origin_uuid);
+        if (cand && cand.type !== "Star") origin = cand;
+      }
+      if (origin) {
+        const traveled = Math.max(0, Math.min(4.5e10, this.liveMeta.qt_traveled_m || 0));
+        const hdgRad = ((this.liveFrame?.vehicle?.heading ?? 0) * Math.PI) / 180;
+        const px = origin.x + Math.sin(hdgRad) * traveled;
+        const py = origin.y + Math.cos(hdgRad) * traveled;
+        return {
+          x: px,
+          y: py,
+          z: origin.z,
+          inQt: true,
+          unknownDestQt: true,
+          onSurface: false,
+          origin,
+          dest: null,
+          remainingM: this.liveMeta.qt_remaining_m,
+          destName: this.liveMeta.qt_dest_name || "QT Target",
+        };
+      }
+    }
+
     // 3. Holding at an Orbital Marker (OM-1..OM-6) after jumping around a planet
     if (fix === "orbital_marker" && this.liveMeta.om_label && this.liveMeta.om_body_uuid) {
       const body = this.byUuid.get(this.liveMeta.om_body_uuid);
@@ -1747,7 +1777,19 @@ export class StarmapCanvas {
       return;
     }
 
-    if (pos.inQt && pos.dest) {
+    if (pos.inQt && pos.unknownDestQt && pos.origin) {
+      const pa = this.project(pos.origin.x, pos.origin.y, pos.origin.z);
+      const pShip = this.project(pos.x, pos.y, pos.z);
+      ctx.save();
+      ctx.strokeStyle = "rgba(82, 200, 255, 0.78)";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([7, 5]);
+      ctx.beginPath();
+      ctx.moveTo(pa.sx, pa.sy);
+      ctx.lineTo(pShip.sx, pShip.sy);
+      ctx.stroke();
+      ctx.restore();
+    } else if (pos.inQt && pos.dest) {
       const pShip = this.project(pos.x, pos.y, pos.z);
       const pb = this.project(pos.dest.x, pos.dest.y, pos.dest.z);
       ctx.save();
@@ -1811,15 +1853,17 @@ export class StarmapCanvas {
     const effAlt = this._effectiveAltitudeM();
     const suffix = pos.inboundUnknownOrigin
       ? ` · INBOUND ${formatDistance(pos.remainingM)}`
-      : pos.atOrbitalMarker && pos.omLabel
-        ? ` · ${pos.omLabel}`
-        : pos.atWaypoint
-          ? " · MID-QT"
-          : pos.onSurface && effAlt != null
-            ? ` · ${Math.round(effAlt)}m`
-            : pos.departed
-              ? " · DEPARTING"
-              : "";
+      : pos.unknownDestQt
+        ? ` · QT → ${pos.destName}${pos.remainingM ? ` (${formatDistance(pos.remainingM)})` : ""}`
+        : pos.atOrbitalMarker && pos.omLabel
+          ? ` · ${pos.omLabel}`
+          : pos.atWaypoint
+            ? " · MID-QT"
+            : pos.onSurface && effAlt != null
+              ? ` · ${Math.round(effAlt)}m`
+              : pos.departed
+                ? " · DEPARTING"
+                : "";
     ctx.font = '500 10.5px "Exo 2", sans-serif';
     ctx.fillStyle = pos.inQt ? "#52C8FF" : "#4DE0A5";
     ctx.fillText(`${shipLabel}${suffix}`, p.sx + 13, p.sy - 13);
